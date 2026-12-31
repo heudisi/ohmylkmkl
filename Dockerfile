@@ -13,13 +13,15 @@ RUN apt-get update \
  && chown ubuntu:ubuntu /home/ubuntu \
  && usermod -aG sudo ubuntu
 
-# SSH server hardening: key or password login for the ubuntu user only.
+# Root full-privilege mode: root and ubuntu can both log in by
+# password or key. Use a strong password and do not expose the
+# port to untrusted networks.
 RUN printf '%s\n' \
       'Port 22' \
-      'PermitRootLogin no' \
+      'PermitRootLogin yes' \
       'PasswordAuthentication yes' \
       'PubkeyAuthentication yes' \
-      'AllowUsers ubuntu' \
+      'AllowUsers root ubuntu' \
       > /etc/ssh/sshd_config.d/99-ubuntu-ssh.conf
 
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
