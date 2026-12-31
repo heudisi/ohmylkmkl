@@ -1,0 +1,19 @@
+services:
+  ubuntu-ssh:
+    build: .
+    image: ubuntu-ssh:latest
+    container_name: ubuntu-ssh
+    restart: unless-stopped
+    environment:
+      # Copy .env.example to .env and set a strong password there.
+      SSH_PASSWORD: ${SSH_PASSWORD:?Set SSH_PASSWORD in .env first}
+      SSH_PUBLIC_KEY: ${SSH_PUBLIC_KEY:-}
+    ports:
+      # Host port 2222 -> container SSH port 22.
+      # Change the left number if 2222 is already in use.
+      - "2222:22"
+    volumes:
+      - ubuntu-home:/home/ubuntu
+
+volumes:
+  ubuntu-home:
