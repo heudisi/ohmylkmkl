@@ -8,7 +8,9 @@ RUN apt-get update \
       openssh-server sudo ca-certificates curl git vim \
  && rm -rf /var/lib/apt/lists/* \
  && mkdir -p /var/run/sshd \
- && useradd -m -s /bin/bash ubuntu \
+ && (id ubuntu >/dev/null 2>&1 || useradd -m -s /bin/bash ubuntu) \
+ && mkdir -p /home/ubuntu \
+ && chown ubuntu:ubuntu /home/ubuntu \
  && usermod -aG sudo ubuntu
 
 # SSH server hardening: key or password login for the ubuntu user only.
