@@ -4,6 +4,11 @@ set -eu
 # Generate SSH host keys on first start.
 ssh-keygen -A >/dev/null 2>&1 || true
 
+# Ensure the home directory is usable (e.g. when a volume is mounted).
+mkdir -p /home/ubuntu /run/sshd
+chown ubuntu:ubuntu /home/ubuntu
+chmod 750 /home/ubuntu
+
 # Set the ubuntu user's password from the environment.
 # Never hardcode a real password in this repository.
 if [ -n "${SSH_PASSWORD:-}" ]; then
