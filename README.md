@@ -20,27 +20,48 @@ kmi-trim / susfs / zeromount-vfs`，手动钩子不使用（官方不支持，�
 
 ## 用 GitHub Actions 编译（推荐）
 
-1. 把本目录全部文件上传到 GitHub 仓库（包括 `.github/workflows/build-match.yml`）。
-2. 打开仓库的 **Actions** 页，选择 **Build OnePlus 16 GKI Kernel (6.18.21)**。
-3. 点 **Run workflow**，参数保持默认（SUSFS、ZeroMount 都启用），再点绿色按钮。
-4. 等待编译完成（通常几十分钟）。成功后在运行页面下方 **Artifacts**
-   下载 `oneplus16-gki-6.18.21-dist`，内含 `Image`、`.config`、
-   `build-info.txt`、`SHA256SUMS`。
-5. 失败时点开红色步骤看日志：补丁应用不干净、配置未生效、版本串不一致
-   都会让脚本以非零状态中止，日志会写明是哪一项。
+本包所在仓库：`heudisi/ohmylkmkl`（「主要」分支）。
+
+先预检、后完整编译，不要一上来就跑完整编译：
+
+1. 打开仓库的 **Actions** 页，选择 **Build OnePlus 16 GKI Kernel (6.18.21)**。
+2. 点 **Run workflow**，参数保持默认：`preflight_only=1`（快速预检）、
+   SUSFS、ZeroMount 都启用，再点绿色按钮。
+3. 预检只需几分钟：只验证源码锁定提交、SUSFS/ZeroMount 补丁能否干净应用、
+   `selected.config` 是否逐项生效，不做完整编译。成功后在 **Artifacts**
+   可下载预检日志 `oneplus16-gki-6.18.21-preflight-log`（`build.log`）。
+4. 预检通过后，再次 **Run workflow**，把 `preflight_only` 改为 `0`
+   做完整编译（通常几十分钟，工作流超时上限 355 分钟）。
+   成功后在运行页面下方 **Artifacts** 下载 `oneplus16-gki-6.18.21-dist`，
+   内含 `Image`、`.config`、`build-info.txt`、`SHA256SUMS`。
+5. 失败时点开红色步骤看日志，日志里有 `[阶段 x/6]` 标记定位失败环节；
+   Actions 也会自动上传 `build.log` 到
+   `oneplus16-gki-6.18.21-build-log` 产物。补丁应用不干净、配置未生效、
+   版本串不一致都会让脚本以非零状态中止，日志会写明是哪一项。
+
+工作流说明：Ubuntu 24.04 默认 clang 18 低于脚本要求的 19+，工作流会自动
+安装 clang-20 并设为默认，同时释放 runner 磁盘空间；同分支重复运行时
+新运行会自动取消旧运行（concurrency），避免重复占用。
 
 ## 本地编译
 
-需要 Linux（Ubuntu 24.04 左右）、约 60 GB 磁盘、8 GB 以上内存：
+需要 Linux（Ubuntu 24.04 左右）、约 60 GB 磁盘、8 GB 以上内存。
+注意 Ubuntu 24.04 默认 clang 18 低于脚本要求的 19+，需装 clang-20 并设为默认：
 
 ```bash
-sudo apt-get install -y clang lld llvm flex bison bc libssl-dev libelf-dev dwarves python3 patch git make
+sudo apt-get install -y clang-20 lld-20 llvm-20 flex bison bc libssl-dev libelf-dev dwarves python3 patch git make
+PREFLIGHT_ONLY=1 bash build-match.sh
 bash build-match.sh
 bash verify.sh
 ```
 
-可选环境变量：`ENABLE_SUSFS=0`、`ENABLE_ZEROMOUNT=0`（ZeroMount 依赖 SUSFS，
-不能单独开）、`JOBS=<并行数>`（仍受内存封顶）、`WORK_DIR`、`DIST_DIR`。
+先用 `PREFLIGHT_ONLY=1` 跑快速预检（源码锁定、补丁应用、配置生效，
+几分钟），通过后再去掉该变量做完整编译。全程日志 tee 到 `build.log`，
+并输出 `[阶段 x/6]` 标记。
+
+可选环境变量：`PREFLIGHT_ONLY=1`、`ENABLE_SUSFS=0`、`ENABLE_ZEROMOUNT=0`
+（ZeroMount 依赖 SUSFS，不能单独开）、`JOBS=<并行数>`（仍受内存封顶）、
+`WORK_DIR`、`DIST_DIR`。
 
 脚本行为要点：
 

@@ -13,6 +13,12 @@ source "$SCRIPT_DIR/version.env"
 
 ENABLE_SUSFS="${ENABLE_SUSFS:-1}"
 ENABLE_ZEROMOUNT="${ENABLE_ZEROMOUNT:-1}"
+PREFLIGHT_ONLY="${PREFLIGHT_ONLY:-0}"
+
+# 全程日志 tee 到脚本目录 build.log（与 GitHub Actions 工作流上传路径一致）。
+BUILD_LOG="${BUILD_LOG:-$SCRIPT_DIR/build.log}"
+: > "$BUILD_LOG"
+exec > >(tee -a "$BUILD_LOG") 2>&1
 WORK_DIR="${WORK_DIR:-$SCRIPT_DIR/work}"
 DIST_DIR="${DIST_DIR:-$SCRIPT_DIR/dist}"
 COMMON_DIR="$WORK_DIR/common"
@@ -23,15 +29,20 @@ OUT_DIR="$WORK_DIR/out"
 
 log() { printf '[build-match] %s\n' "$*"; }
 die() { printf '[build-match] 错误：%s\n' "$*" >&2; exit 1; }
+stage() { printf '\n[阶段 %s/6] %s\n' "$1" "$2"; }
 
 case "$ENABLE_SUSFS" in 0|1) ;; *) die "ENABLE_SUSFS 只能是 0 或 1，当前为 $ENABLE_SUSFS" ;; esac
 case "$ENABLE_ZEROMOUNT" in 0|1) ;; *) die "ENABLE_ZEROMOUNT 只能是 0 或 1，当前为 $ENABLE_ZEROMOUNT" ;; esac
+case "$PREFLIGHT_ONLY" in 0|1) ;; *) die "PREFLIGHT_ONLY 只能是 0 或 1，当前为 $PREFLIGHT_ONLY" ;; esac
+if [ "$PREFLIGHT_ONLY" = "1" ]; then
+  log "快速预检模式（PREFLIGHT_ONLY=1）：只验源码锁定、补丁应用与配置生效，不做完整编译"
+fi
 if [ "$ENABLE_ZEROMOUNT" = "1" ] && [ "$ENABLE_SUSFS" != "1" ]; then
   die "ZeroMount 依赖 SUSFS：ENABLE_ZEROMOUNT=1 时必须同时 ENABLE_SUSFS=1"
 fi
 
-# ---------- 预检：工具链与磁盘 ----------
-log "预检工具链与磁盘空间"
+# ---------- 阶段 1：预检工具链与磁盘 ----------
+stage 1 "预检工具链与磁盘空间"
 missing=()
 for tool in git make clang ld.lld llvm-ar llvm-nm llvm-objcopy llvm-strip \
             python3 patch flex bison bc openssl sha256sum strings; do
@@ -40,7 +51,16 @@ done
 if [ "${#missing[@]}" -gt 0 ]; then
   die "缺少工具：${missing[*]}。Ubuntu/Debian 可安装：clang lld llvm flex bison bc libssl-dev libelf-dev dwarves python3 patch git make"
 fi
-clang --version | head -n 1 | sed 's/^/[build-match] clang: /'
+clang_version_line="$(clang --version | head -n 1)"
+log "clang: $clang_version_line"
+clang_major="$(printf '%s' "$clang_version_line" | sed -nE 's/.*clang version ([0-9]+).*/\1/p')"
+if [ -z "$clang_major" ]; then
+  die "无法解析 clang 版本（输出：$clang_version_line），请安装 clang-20 后重试：sudo apt-get install -y clang-20 lld-20 llvm-20"
+fi
+if [ "$clang_major" -lt 19 ]; then
+  die "clang 版本过低：当前主版本 $clang_major，ACK android17-6.18 需要 clang 19 或更高。请安装 clang-20 并设为默认 clang 后重试：sudo apt-get install -y clang-20 lld-20 llvm-20（GitHub Actions 工作流会自动安装 clang-20）"
+fi
+log "clang 主版本 $clang_major，满足 >=19 要求"
 
 mkdir -p "$WORK_DIR" "$DIST_DIR"
 avail_kb="$(df -Pk "$WORK_DIR" | awk 'NR==2 {print $4}')"
@@ -86,6 +106,7 @@ clone_or_update() {
   fi
 }
 
+stage 2 "获取源码并校验锁定提交（ACK $KERNEL_BRANCH / $KERNEL_COMMIT，KernelSU $KERNELSU_VERSION）"
 log "获取 ACK 内核源码（分支 $KERNEL_BRANCH，锁定提交 $KERNEL_COMMIT）"
 clone_or_update "$KERNEL_REPO" "$COMMON_DIR" "$KERNEL_BRANCH"
 if git -C "$COMMON_DIR" rev-parse --verify --quiet "${KERNEL_COMMIT}^{commit}" >/dev/null; then
@@ -113,7 +134,8 @@ else
 fi
 clean_tree "$KSU_DIR"
 
-# ---------- SUSFS 补丁（先于 ZeroMount，遵循上游 50 → 60 顺序） ----------
+# ---------- 阶段 3：SUSFS / ZeroMount 补丁（SUSFS 先于 ZeroMount，遵循上游 50 → 60 顺序） ----------
+stage 3 "应用 SUSFS / ZeroMount 补丁（应用不干净立即中止）"
 apply_patch_strict() {
   local dir="$1" patch_file="$2" label="$3"
   log "应用补丁：$label（$(basename "$patch_file")）"
@@ -176,7 +198,8 @@ if [ "$ENABLE_ZEROMOUNT" = "1" ]; then
   apply_patch_strict "$COMMON_DIR" "$zm_patch" "ZeroMount 60 号 VFS（移植）"
 fi
 
-# ---------- KernelSU 内置注入 ----------
+# ---------- 阶段 4：KernelSU 内置注入与配置逐项校验 ----------
+stage 4 "注入 KernelSU 驱动并逐项校验 selected.config"
 log "注入 KernelSU 驱动（内置模式）"
 ln -sfn "$KSU_DIR/kernel" "$COMMON_DIR/drivers/kernelsu"
 if ! grep -q 'kernelsu' "$COMMON_DIR/drivers/Makefile"; then
@@ -271,7 +294,14 @@ while IFS= read -r line || [ -n "$line" ]; do
 done < "$SCRIPT_DIR/selected.config"
 log "选中配置全部生效"
 
-# ---------- 编译 ----------
+if [ "$PREFLIGHT_ONLY" = "1" ]; then
+  log "预检通过：源码锁定提交 $KERNEL_COMMIT（$KERNEL_VERSION）、SUSFS/ZeroMount 补丁应用、selected.config 逐项校验均已通过。"
+  log "预检模式不做完整编译，未产出 Image；确认无误后以 PREFLIGHT_ONLY=0 重新运行完整编译。"
+  exit 0
+fi
+
+# ---------- 阶段 5：编译 ----------
+stage 5 "编译 Image"
 log "开始编译 Image（-j${JOBS}），这一步通常需要几十分钟"
 make -C "$COMMON_DIR" O="$OUT_DIR" ARCH="$ARCH" LLVM=1 -j"$JOBS" Image
 
@@ -287,7 +317,8 @@ else
   die "Image 中找不到目标版本串 $TARGET_UNAME，中止产出"
 fi
 
-# ---------- 产出 ----------
+# ---------- 阶段 6：产出与校验清单 ----------
+stage 6 "产出 dist 产物与 SHA256SUMS"
 mkdir -p "$DIST_DIR"
 cp -f "$image_path" "$DIST_DIR/Image"
 cp -f "$OUT_DIR/.config" "$DIST_DIR/.config"
