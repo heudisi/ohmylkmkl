@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# pack_version=2027.01.02-2
 # 一加 16（PYB110）GKI 内核编译脚本
 # 目标：ACK android17-6.18 / 6.18.21 + KernelSU v3.3.2 内置 + SUSFS v2.4.0 社区移植
 #       + ZeroMount VFS（上游 60 号补丁最高到 android16-6.12，6.18 为移植尝试）。
@@ -8,8 +9,19 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
+# 全文件版本握手：脚本自身版本必须与 version.env 的 PACK_VERSION 一致，
+# 否则说明仓库文件是分批上传的混版，整包覆盖上传后再运行。
+PACK_VERSION_SELF="2027.01.02-2"
+
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/version.env"
+
+if [ "${PACK_VERSION:-}" != "$PACK_VERSION_SELF" ]; then
+  printf '[build-match] 错误：版本握手失败：build-match.sh pack_version=%s，version.env PACK_VERSION=%s。\n' \
+    "$PACK_VERSION_SELF" "${PACK_VERSION:-（缺失）}" >&2
+  printf '[build-match] 仓库文件疑似分批上传的混版，请把编译包整包覆盖上传（version.env、build-match.sh、.github/workflows/build-match.yml 同批）后重试。\n' >&2
+  exit 1
+fi
 
 ENABLE_SUSFS="${ENABLE_SUSFS:-1}"
 ENABLE_ZEROMOUNT="${ENABLE_ZEROMOUNT:-1}"
@@ -21,6 +33,10 @@ BUILD_LOG="${BUILD_LOG:-$SCRIPT_DIR/build.log}"
 exec > >(tee -a "$BUILD_LOG") 2>&1
 WORK_DIR="${WORK_DIR:-$SCRIPT_DIR/work}"
 DIST_DIR="${DIST_DIR:-$SCRIPT_DIR/dist}"
+# 预检产物与完整编译产物隔离：预检写 dist-preflight/，不触碰 dist/ 旧产物；
+# 完整编译产出前把旧 dist/ 整体移走为 dist-prev/，SHA256SUMS 只列本次产物。
+DIST_PREFLIGHT_DIR="${DIST_PREFLIGHT_DIR:-${DIST_DIR}-preflight}"
+DIST_PREV_DIR="${DIST_PREV_DIR:-${DIST_DIR}-prev}"
 COMMON_DIR="$WORK_DIR/common"
 KSU_DIR="$WORK_DIR/KernelSU"
 SUSFS_DIR="$WORK_DIR/susfs4ksu"
@@ -62,7 +78,31 @@ if [ "$clang_major" -lt 19 ]; then
 fi
 log "clang 主版本 $clang_major，满足 >=19 要求"
 
-mkdir -p "$WORK_DIR" "$DIST_DIR"
+# LLVM 工具链混版本硬校验：clang/ld.lld/llvm-ar/llvm-objcopy 主版本必须一致，
+# 混版本会在链接期才失败，预检阶段直接中止（不再只警告）。
+tool_major() {
+  local tool="$1" out ver
+  out="$("$tool" --version 2>&1 | head -n 5)"
+  ver="$(printf '%s\n' "$out" | grep -Eo '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1)"
+  [ -n "$ver" ] || return 1
+  printf '%s' "${ver%%.*}"
+}
+for llvm_tool in ld.lld llvm-ar llvm-objcopy; do
+  if ! llvm_major="$(tool_major "$llvm_tool")"; then
+    die "无法解析 $llvm_tool 版本，请安装与 clang 同主版本的工具链：sudo apt-get install -y clang-20 lld-20 llvm-20"
+  fi
+  log "$llvm_tool 主版本 $llvm_major"
+  if [ "$llvm_major" != "$clang_major" ]; then
+    die "LLVM 工具链混版本：clang 主版本 $clang_major，但 $llvm_tool 主版本 $llvm_major。混版本会在链接期失败，中止。请统一安装同一主版本：sudo apt-get install -y clang-20 lld-20 llvm-20 并设为默认（GitHub Actions 工作流会自动安装 clang-20 全套）"
+  fi
+done
+log "LLVM 工具链主版本一致（均为 $clang_major）"
+
+mkdir -p "$WORK_DIR"
+if [ "$PREFLIGHT_ONLY" = "1" ]; then
+  mkdir -p "$DIST_PREFLIGHT_DIR"
+  log "预检产物目录：$DIST_PREFLIGHT_DIR（不触碰 $DIST_DIR 旧产物）"
+fi
 avail_kb="$(df -Pk "$WORK_DIR" | awk 'NR==2 {print $4}')"
 avail_gb=$((avail_kb / 1024 / 1024))
 log "工作目录可用磁盘约 ${avail_gb} GB"
@@ -295,8 +335,33 @@ done < "$SCRIPT_DIR/selected.config"
 log "选中配置全部生效"
 
 if [ "$PREFLIGHT_ONLY" = "1" ]; then
-  log "预检通过：源码锁定提交 $KERNEL_COMMIT（$KERNEL_VERSION）、SUSFS/ZeroMount 补丁应用、selected.config 逐项校验均已通过。"
-  log "预检模式不做完整编译，未产出 Image；确认无误后以 PREFLIGHT_ONLY=0 重新运行完整编译。"
+  # 编译探针：真编一个最小目标，证明当前 clang 能编 6.18 源码，
+  # 而不只是补丁与配置对齐；探针失败在此定位，不等完整编译才暴露。
+  log "预检编译探针：编译最小目标 init/version.o（验证 clang $clang_major 能编 6.18 源码）"
+  if ! make -C "$COMMON_DIR" O="$OUT_DIR" ARCH="$ARCH" LLVM=1 -j"$JOBS" init/version.o; then
+    die "预检编译探针失败：clang $clang_major 无法编译 6.18 源码的最小目标 init/version.o。先看上方第一个 error 定位（工具链版本/缺头文件/补丁破坏源码），修复后再跑完整编译"
+  fi
+  [ -f "$OUT_DIR/init/version.o" ] || die "预检编译探针未产出 init/version.o，中止"
+  log "预检编译探针通过：init/version.o 编译成功"
+
+  mkdir -p "$DIST_PREFLIGHT_DIR"
+  {
+    echo "pack_version=$PACK_VERSION_SELF"
+    echo "device=$DEVICE_MODEL android=$ANDROID_VERSION arch=$ARCH page_size=$PAGE_SIZE"
+    echo "target_uname=$TARGET_UNAME"
+    echo "kernel_commit=$(git -C "$COMMON_DIR" rev-parse HEAD)"
+    echo "kernelsu=$KERNELSU_VERSION commit=$(git -C "$KSU_DIR" rev-parse HEAD)"
+    echo "susfs=$SUSFS_VERSION branch=$SUSFS_BRANCH enable=$ENABLE_SUSFS"
+    echo "zeromount_enable=$ENABLE_ZEROMOUNT symbol=$zm_symbol"
+    echo "clang_major=$clang_major probe=init/version.o result=pass"
+    echo "preflight_time_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "result=preflight_pass"
+  } > "$DIST_PREFLIGHT_DIR/preflight-report.txt"
+  cp -f "$SCRIPT_DIR/version.env" "$DIST_PREFLIGHT_DIR/version.env"
+  (cd "$DIST_PREFLIGHT_DIR" && sha256sum preflight-report.txt version.env > SHA256SUMS)
+
+  log "预检通过：源码锁定提交 $KERNEL_COMMIT（$KERNEL_VERSION）、SUSFS/ZeroMount 补丁应用、selected.config 逐项校验、编译探针均已通过。"
+  log "预检报告在 $DIST_PREFLIGHT_DIR（未触碰 $DIST_DIR 旧产物）；预检模式不做完整编译，未产出 Image。确认无误后以 PREFLIGHT_ONLY=0 重新运行完整编译。"
   exit 0
 fi
 
@@ -319,11 +384,18 @@ fi
 
 # ---------- 阶段 6：产出与校验清单 ----------
 stage 6 "产出 dist 产物与 SHA256SUMS"
+# 旧 dist 产物整体移走，避免残留文件混入本次 SHA256SUMS。
+if [ -d "$DIST_DIR" ] && [ -n "$(ls -A "$DIST_DIR" 2>/dev/null)" ]; then
+  rm -rf "$DIST_PREV_DIR"
+  mv "$DIST_DIR" "$DIST_PREV_DIR"
+  log "旧 dist 产物已移至 $DIST_PREV_DIR，本次 SHA256SUMS 只列本次产物"
+fi
 mkdir -p "$DIST_DIR"
 cp -f "$image_path" "$DIST_DIR/Image"
 cp -f "$OUT_DIR/.config" "$DIST_DIR/.config"
 cp -f "$SCRIPT_DIR/version.env" "$DIST_DIR/version.env"
 {
+  echo "pack_version=$PACK_VERSION_SELF"
   echo "device=$DEVICE_MODEL android=$ANDROID_VERSION arch=$ARCH page_size=$PAGE_SIZE"
   echo "target_uname=$TARGET_UNAME"
   echo "kernel_commit=$(git -C "$COMMON_DIR" rev-parse HEAD)"

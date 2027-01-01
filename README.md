@@ -5,6 +5,15 @@
 内置 KernelSU，并尝试加入 SUSFS 与 ZeroMount VFS 补丁。
 
 > 本包只支持一加 16 / PYB110。其他机型不要使用。
+>
+> 编译包版本 `pack_version=2027.01.02-2`。更新时必须**整包覆盖上传**
+> （`version.env`、`build-match.sh`、`.github/workflows/build-match.yml`
+> 同一批），不要分批只传单个文件：三处版本握手不一致时工作流和脚本都会
+> 直接中止，并提示整包覆盖。
+>
+> ⚠️ 仓库是**公开**的：不要把原厂 `boot.img` / `init_boot.img` 模板
+> （如 `boot-template.img`）提交到仓库，`.gitignore` 已忽略 `*.img`，
+> 但手动强制添加仍会泄露原厂镜像。重打包请在本地或一加 16 空间里做。
 
 ## 锁定版本与来源
 
@@ -27,21 +36,30 @@ kmi-trim / susfs / zeromount-vfs`，手动钩子不使用（官方不支持，�
 1. 打开仓库的 **Actions** 页，选择 **Build OnePlus 16 GKI Kernel (6.18.21)**。
 2. 点 **Run workflow**，参数保持默认：`preflight_only=1`（快速预检）、
    SUSFS、ZeroMount 都启用，再点绿色按钮。
-3. 预检只需几分钟：只验证源码锁定提交、SUSFS/ZeroMount 补丁能否干净应用、
-   `selected.config` 是否逐项生效，不做完整编译。成功后在 **Artifacts**
-   可下载预检日志 `oneplus16-gki-6.18.21-preflight-log`（`build.log`）。
+3. 预检只需几分钟：验证源码锁定提交、SUSFS/ZeroMount 补丁能否干净应用、
+   `selected.config` 是否逐项生效，并真编一个最小目标（`init/version.o`）
+   作编译探针，证明 clang 能编 6.18 源码；不做完整编译，报告写到
+   `dist-preflight/`（不触碰 `dist/` 旧产物）。成功后在 **Artifacts**
+   可下载预检产物（名字带运行号与包版本，如
+   `oneplus16-gki-6.18.21-preflight-r12-pack2027.01.02-2`，保留 14 天）。
 4. 预检通过后，再次 **Run workflow**，把 `preflight_only` 改为 `0`
    做完整编译（通常几十分钟，工作流超时上限 355 分钟）。
-   成功后在运行页面下方 **Artifacts** 下载 `oneplus16-gki-6.18.21-dist`，
-   内含 `Image`、`.config`、`build-info.txt`、`SHA256SUMS`。
+   成功后在运行页面下方 **Artifacts** 下载 dist 产物（名字带运行号与
+   包版本，如 `oneplus16-gki-6.18.21-dist-r13-pack2027.01.02-2`），
+   内含 `Image`、`.config`、`build-info.txt`、`SHA256SUMS`
+   （只列本次产物，旧产物在本地会被移走为 `dist-prev/`）。
 5. 失败时点开红色步骤看日志，日志里有 `[阶段 x/6]` 标记定位失败环节；
-   Actions 也会自动上传 `build.log` 到
-   `oneplus16-gki-6.18.21-build-log` 产物。补丁应用不干净、配置未生效、
-   版本串不一致都会让脚本以非零状态中止，日志会写明是哪一项。
+   无论成功、失败、取消还是超时，Actions 都会上传 `build.log` 产物
+   （名字带运行号与包版本）。补丁应用不干净、配置未生效、版本串不一致
+   都会让脚本以非零状态中止，日志会写明是哪一项。
+   若第一步「Validate pack version handshake」就失败，说明仓库文件是
+   分批上传的混版，按提示整包覆盖上传后重试。
 
 工作流说明：Ubuntu 24.04 默认 clang 18 低于脚本要求的 19+，工作流会自动
-安装 clang-20 并设为默认，同时释放 runner 磁盘空间；同分支重复运行时
-新运行会自动取消旧运行（concurrency），避免重复占用。
+安装 clang-20 全套（clang/lld/llvm 同主版本，脚本对混版本硬中止）并设为
+默认，同时释放 runner 磁盘空间；同分支重复触发时排队等待，不自动取消
+正在跑的长编译（concurrency `cancel-in-progress: false`）；
+工作流权限为最小只读（`permissions: contents: read`）。
 
 ## 本地编译
 
@@ -55,9 +73,14 @@ bash build-match.sh
 bash verify.sh
 ```
 
-先用 `PREFLIGHT_ONLY=1` 跑快速预检（源码锁定、补丁应用、配置生效，
-几分钟），通过后再去掉该变量做完整编译。全程日志 tee 到 `build.log`，
-并输出 `[阶段 x/6]` 标记。
+先用 `PREFLIGHT_ONLY=1` 跑快速预检（源码锁定、补丁应用、配置生效、
+最小目标编译探针，几分钟；报告写 `dist-preflight/`，不删 `dist/` 旧产物），
+通过后再去掉该变量做完整编译（旧 `dist/` 产物移走为 `dist-prev/`，
+`SHA256SUMS` 只列本次产物）。全程日志 tee 到 `build.log`，
+并输出 `[阶段 x/6]` 标记。脚本启动时会校验版本握手：
+`version.env` 的 `PACK_VERSION` 与脚本 `pack_version` 不一致直接中止，
+提示整包覆盖。clang/ld.lld/llvm-ar/llvm-objcopy 主版本不一致也会
+直接中止，不再只警告。
 
 可选环境变量：`PREFLIGHT_ONLY=1`、`ENABLE_SUSFS=0`、`ENABLE_ZEROMOUNT=0`
 （ZeroMount 依赖 SUSFS，不能单独开）、`JOBS=<并行数>`（仍受内存封顶）、

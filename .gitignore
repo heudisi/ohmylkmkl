@@ -1,5 +1,10 @@
 dist/
+dist-preflight/
+dist-prev/
 work/
 out/
+boot-template.img
+*.img
+build.log
 *.rej
 *.orig
