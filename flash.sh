@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# pack_version=2027.01.02-3
+# pack_version=2027.01.02-4
 # 一加 16（PYB110）刷入脚本（默认只预演，不真刷）
 # 真刷条件（缺一不可）：
 #   1. FLASH_DRY_RUN=0
 #   2. FLASH_CONFIRM=YES_I_UNDERSTAND
 #   3. 设备通过 PYB110 + oplus + Android 17 + 6.18 内核四项 AND 校验
-#   4. 待刷 boot.img 的 SHA256 能在 dist/SHA256SUMS 中查到且一致
+#   4. 待刷 boot.img 同目录的 build-manifest.txt 身份核对通过，且其 SHA256
+#      能在同目录 SHA256SUMS 中查到且一致（manifest/SHA 绑定所选镜像同目录）
 #      （或显式提供 BOOT_SHA256 环境变量）
 # 注意：build-match.sh 产出的是裸 Image，不能直接刷；BOOT_IMG 必须是
 #       用原厂 boot 模板重打包好的 boot.img。
@@ -20,7 +21,7 @@ BOOT_IMG="${BOOT_IMG:-$DIST_DIR/boot.img}"
 # 全文件版本握手：本脚本 pack_version 必须与 version.env 一致（大写字段+小写标记），
 # 且 dist/build-manifest.txt 的 pack_version/目标/项目指纹必须与当前包一致，
 # 否则说明是新旧混搭或旧产物，拒绝继续。
-PACK_VERSION_SELF="2027.01.02-3"
+PACK_VERSION_SELF="2027.01.02-4"
 if [ "${PACK_VERSION:-}" != "$PACK_VERSION_SELF" ]; then
   printf '[flash] 错误：版本握手失败：本脚本 pack_version=%s，version.env PACK_VERSION=%s。仓库文件疑似混版，请整包覆盖上传后重试。\n' \
     "$PACK_VERSION_SELF" "${PACK_VERSION:-（缺失）}" >&2
@@ -31,7 +32,37 @@ if ! grep -qxF "# pack_version=$PACK_VERSION_SELF" "$SCRIPT_DIR/version.env"; th
   exit 1
 fi
 [ -f "$SCRIPT_DIR/selected.config" ] || { printf '[flash] 错误：缺失身份文件 selected.config，中止。请整包覆盖上传后重试。\n' >&2; exit 1; }
-SELECTED_CONFIG_SHA256="$(sha256sum "$SCRIPT_DIR/selected.config" | awk '{print $1}')"
+# 指纹规范化（与 build-match.sh/空间一致）：kernel_commit 截前 12 位；
+# selected.config 身份哈希只按有效配置行计算（去注释/空行，按开关过滤/补齐）。
+effective_selected_config_sha256() {
+  local en_susfs="$1" en_zm="$2" line has_susfs=0 has_zm=0
+  {
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        CONFIG_KSU_SUSFS=y)
+          has_susfs=1
+          [ "$en_susfs" = "1" ] && printf '%s\n' "$line"
+          ;;
+        CONFIG_ZEROMOUNT=y|CONFIG_NOMOUNT=y)
+          has_zm=1
+          [ "$en_zm" = "1" ] && printf '%s\n' "CONFIG_ZEROMOUNT=y"
+          ;;
+        CONFIG_*=*|'# CONFIG_'*' is not set')
+          printf '%s\n' "$line"
+          ;;
+        *) ;;
+      esac
+    done < "$SCRIPT_DIR/selected.config"
+    if [ "$en_susfs" = "1" ] && [ "$has_susfs" = "0" ]; then printf '%s\n' "CONFIG_KSU_SUSFS=y"; fi
+    if [ "$en_zm" = "1" ] && [ "$has_zm" = "0" ]; then printf '%s\n' "CONFIG_ZEROMOUNT=y"; fi
+  } | sha256sum | awk '{print $1}'
+}
+effective_selected_patches() {
+  local patches="ksu-setup,kprobes,overlayfs,tmpfs-xattr,kmi-trim"
+  [ "$1" = "1" ] && patches="$patches,susfs"
+  [ "$2" = "1" ] && patches="$patches,zeromount-vfs"
+  printf '%s' "$patches"
+}
 PROJECT_FINGERPRINT="$(printf '%s\n' \
   "pack_version=$PACK_VERSION_SELF" \
   "device_model=$DEVICE_MODEL" \
@@ -39,16 +70,20 @@ PROJECT_FINGERPRINT="$(printf '%s\n' \
   "arch=$ARCH" \
   "page_size=$PAGE_SIZE" \
   "target_uname=$TARGET_UNAME" \
-  "kernel_commit=$KERNEL_COMMIT" \
+  "kernel_commit=${KERNEL_COMMIT:0:12}" \
   "kernelsu_version=$KERNELSU_VERSION" \
   "enable_susfs=1" \
   "enable_zeromount=1" \
   "susfs_version=$SUSFS_VERSION" \
   "susfs_branch=$SUSFS_BRANCH" \
-  "selected_config_sha256=$SELECTED_CONFIG_SHA256" | sha256sum | cut -c1-16)"
-MANIFEST_FILE="$DIST_DIR/build-manifest.txt"
+  "selected_patches=$(effective_selected_patches 1 1)" \
+  "selected_config_sha256=$(effective_selected_config_sha256 1 1)" | sha256sum | cut -c1-16)"
+# manifest 绑定所选镜像同目录：只认 BOOT_IMG 所在目录的 build-manifest.txt，
+# 不再按固定路径找第一个，避免镜像与 manifest 不是同一产物。
+BOOT_IMG_DIR="$(cd "$(dirname "$BOOT_IMG")" 2>/dev/null && pwd || dirname "$BOOT_IMG")"
+MANIFEST_FILE="$BOOT_IMG_DIR/build-manifest.txt"
 if [ ! -f "$MANIFEST_FILE" ]; then
-  printf '[flash] 错误：缺失 %s，无法核对产物身份（旧版产物或未完整编译），中止。\n' "$MANIFEST_FILE" >&2
+  printf '[flash] 错误：所选镜像同目录缺失 %s，无法核对产物身份（旧版产物或 manifest 与镜像不在同一目录），中止。请把 build-manifest.txt 与 SHA256SUMS 放到 boot.img 同目录。\n' "$MANIFEST_FILE" >&2
   exit 1
 fi
 manifest_get() { sed -nE "s/^$1=//p" "$MANIFEST_FILE" | head -n 1; }
@@ -92,8 +127,8 @@ log "待刷镜像：$BOOT_IMG（${img_size} 字节）"
 
 img_sha="$(sha256sum "$BOOT_IMG" | awk '{print $1}')"
 expected_sha="${BOOT_SHA256:-}"
-if [ -z "$expected_sha" ] && [ -f "$DIST_DIR/SHA256SUMS" ]; then
-  expected_sha="$(awk -v n="$(basename "$BOOT_IMG")" '$2 == n || $2 == "*" n {print $1}' "$DIST_DIR/SHA256SUMS" | head -n 1)"
+if [ -z "$expected_sha" ] && [ -f "$BOOT_IMG_DIR/SHA256SUMS" ]; then
+  expected_sha="$(awk -v n="$(basename "$BOOT_IMG")" '$2 == n || $2 == "*" n {print $1}' "$BOOT_IMG_DIR/SHA256SUMS" | head -n 1)"
 fi
 [ -n "$expected_sha" ] || die "SHA256SUMS 中查不到 $(basename "$BOOT_IMG") 的记录，且未提供 BOOT_SHA256，拒绝刷入"
 [ "$img_sha" = "$expected_sha" ] || die "镜像 SHA256 不一致：实际 $img_sha，期望 $expected_sha，拒绝刷入"

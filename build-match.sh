@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# pack_version=2027.01.02-3
+# pack_version=2027.01.02-4
 # 一加 16（PYB110）GKI 内核编译脚本
 # 目标：ACK android17-6.18 / 6.18.21 + KernelSU v3.3.2 内置 + SUSFS v2.4.0 社区移植
 #       + ZeroMount VFS（上游 60 号补丁最高到 android16-6.12，6.18 为移植尝试）。
@@ -11,7 +11,7 @@ cd "$SCRIPT_DIR"
 
 # 全文件版本握手：脚本自身版本必须与 version.env 的 PACK_VERSION 一致，
 # 否则说明仓库文件是分批上传的混版，整包覆盖上传后再运行。
-PACK_VERSION_SELF="2027.01.02-3"
+PACK_VERSION_SELF="2027.01.02-4"
 # 本包补丁清单（selected.config）锁定哈希：改补丁清单必须从空间重新整包生成，
 # 不允许手改 selected.config 后仍冒充本项目指纹。
 EXPECTED_SELECTED_CONFIG_SHA256="78bdfba18b18cd09012c97515b4fb3f564ff32831eb2b5e63d5f6bbc6a13228f"
@@ -131,11 +131,54 @@ if [ "$ENABLE_ZEROMOUNT" = "1" ] && [ "$ENABLE_SUSFS" != "1" ]; then
   die "ZeroMount 依赖 SUSFS：ENABLE_ZEROMOUNT=1 时必须同时 ENABLE_SUSFS=1"
 fi
 
-# ---------- 有效构建指纹 ----------
+# ---------- 有效构建指纹（规范化） ----------
 # 项目指纹按锁定默认值计算；有效指纹按实际输入（含工作流/环境覆盖）重算。
+# 规范化规则（与一加 16 空间一致，覆盖产物在空间对齐开关后指纹相等）：
+#   - kernel_commit 统一截前 12 位（短/全哈希等价）；
+#   - selected.config 身份哈希只按有效配置行计算：去掉注释与空行，
+#     按 SUSFS/ZeroMount 开关过滤对应行，开关开启但缺行时补齐；
+#   - 补丁清单按有效开关生成（见 effective_selected_patches）。
 # 两者不一致说明本次是覆盖构建，manifest 会如实记录，不冒充项目指纹。
+effective_selected_config_sha256() {
+  # 参数：enable_susfs enable_zeromount
+  local en_susfs="$1" en_zm="$2" line has_susfs=0 has_zm=0
+  {
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        CONFIG_KSU_SUSFS=y)
+          has_susfs=1
+          [ "$en_susfs" = "1" ] && printf '%s\n' "$line"
+          ;;
+        CONFIG_ZEROMOUNT=y|CONFIG_NOMOUNT=y)
+          has_zm=1
+          # ZeroMount 配置名规范化为 CONFIG_ZEROMOUNT，与补丁实际符号无关。
+          [ "$en_zm" = "1" ] && printf '%s\n' "CONFIG_ZEROMOUNT=y"
+          ;;
+        CONFIG_*=*|'# CONFIG_'*' is not set')
+          printf '%s\n' "$line"
+          ;;
+        *)
+          # 注释与空行不参与身份哈希。
+          ;;
+      esac
+    done < "$SCRIPT_DIR/selected.config"
+    # 开关开启但清单缺行时补齐，保证有效片段完整。
+    if [ "$en_susfs" = "1" ] && [ "$has_susfs" = "0" ]; then printf '%s\n' "CONFIG_KSU_SUSFS=y"; fi
+    if [ "$en_zm" = "1" ] && [ "$has_zm" = "0" ]; then printf '%s\n' "CONFIG_ZEROMOUNT=y"; fi
+  } | sha256sum | awk '{print $1}'
+}
+effective_selected_patches() {
+  # 参数：enable_susfs enable_zeromount；补丁清单按有效开关生成。
+  local patches="ksu-setup,kprobes,overlayfs,tmpfs-xattr,kmi-trim"
+  [ "$1" = "1" ] && patches="$patches,susfs"
+  [ "$2" = "1" ] && patches="$patches,zeromount-vfs"
+  printf '%s' "$patches"
+}
 compute_fingerprint() {
   # 参数：target_uname kernel_commit kernelsu_version enable_susfs enable_zeromount susfs_version susfs_branch
+  local kernel_commit_norm="${2:0:12}"
+  local eff_config_sha
+  eff_config_sha="$(effective_selected_config_sha256 "$4" "$5")"
   printf '%s\n' \
     "pack_version=$PACK_VERSION_SELF" \
     "device_model=$DEVICE_MODEL" \
@@ -143,13 +186,14 @@ compute_fingerprint() {
     "arch=$ARCH" \
     "page_size=$PAGE_SIZE" \
     "target_uname=$1" \
-    "kernel_commit=$2" \
+    "kernel_commit=$kernel_commit_norm" \
     "kernelsu_version=$3" \
     "enable_susfs=$4" \
     "enable_zeromount=$5" \
     "susfs_version=$6" \
     "susfs_branch=$7" \
-    "selected_config_sha256=$SELECTED_CONFIG_SHA256" | sha256sum | cut -c1-16
+    "selected_patches=$(effective_selected_patches "$4" "$5")" \
+    "selected_config_sha256=$eff_config_sha" | sha256sum | cut -c1-16
 }
 PROJECT_FINGERPRINT="$(compute_fingerprint "$PROJECT_TARGET_UNAME" "$PROJECT_KERNEL_COMMIT" \
   "$PROJECT_KERNELSU_VERSION" 1 1 "$PROJECT_SUSFS_VERSION" "$PROJECT_SUSFS_BRANCH")"
@@ -161,7 +205,11 @@ if [ "$EFFECTIVE_FINGERPRINT" != "$PROJECT_FINGERPRINT" ]; then
   log "警告：本次为覆盖构建（覆盖项：${BUILD_OVERRIDES:-无}），有效指纹 $EFFECTIVE_FINGERPRINT != 项目指纹 $PROJECT_FINGERPRINT，产物不冒充项目默认配置"
 else
   FINGERPRINT_OVERRIDDEN=0
-  log "构建指纹：项目指纹=$PROJECT_FINGERPRINT 有效指纹=$EFFECTIVE_FINGERPRINT（无覆盖）"
+  if [ -n "$BUILD_OVERRIDES" ]; then
+    log "构建指纹：项目指纹=$PROJECT_FINGERPRINT 有效指纹=$EFFECTIVE_FINGERPRINT（覆盖项 $BUILD_OVERRIDES 经规范化后与项目等价，如短/全哈希）"
+  else
+    log "构建指纹：项目指纹=$PROJECT_FINGERPRINT 有效指纹=$EFFECTIVE_FINGERPRINT（无覆盖）"
+  fi
 fi
 
 # manifest 记录全部实际输入，供空间导入核对与 flash.sh/verify.sh 握手校验。
@@ -197,6 +245,10 @@ write_manifest() {
     echo "zeromount_commit_resolved=$(git -C "$ZM_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
     echo "zeromount_symbol=${zm_symbol:-unknown}"
     echo "selected_config_sha256=$SELECTED_CONFIG_SHA256"
+    echo "effective_selected_config_sha256=$(effective_selected_config_sha256 "$ENABLE_SUSFS" "$ENABLE_ZEROMOUNT")"
+    echo "selected_patches=$(effective_selected_patches "$ENABLE_SUSFS" "$ENABLE_ZEROMOUNT")"
+    echo "kernel_commit_normalized=${KERNEL_COMMIT:0:12}"
+    echo "kernelsu_commit_expected_prefix=${KERNELSU_COMMIT_PREFIX:-none}"
     echo "preflight_only=$PREFLIGHT_ONLY"
     echo "result=$result"
     echo "build_time_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -326,6 +378,22 @@ else
   git clone --branch "$KERNELSU_VERSION" --depth 1 "$KERNELSU_REPO" "$KSU_DIR"
 fi
 clean_tree "$KSU_DIR"
+# KernelSU 钉死提交：v3.3.2 标签对应提交前缀 fdd2012b，checkout 后校验 HEAD，
+# 标签被移动或拉错版本时中止（不只钉标签）。覆盖到其他版本时不适用此钉。
+ksu_head="$(git -C "$KSU_DIR" rev-parse HEAD)"
+log "KernelSU HEAD：$ksu_head"
+if [ "$KERNELSU_VERSION" = "v3.3.2" ]; then
+  case "$ksu_head" in
+    "${KERNELSU_COMMIT_PREFIX:-fdd2012b}"*)
+      log "KernelSU 提交钉校验通过：HEAD 前缀 ${KERNELSU_COMMIT_PREFIX:-fdd2012b}"
+      ;;
+    *)
+      die "KernelSU v3.3.2 提交钉校验失败：期望 HEAD 前缀 ${KERNELSU_COMMIT_PREFIX:-fdd2012b}，实际 $ksu_head。标签可能被移动或拉取了错误版本，中止"
+      ;;
+  esac
+else
+  log "警告：KernelSU 版本被覆盖为 $KERNELSU_VERSION，v3.3.2 提交钉（fdd2012b）不适用，未校验提交"
+fi
 
 # ---------- 阶段 3：SUSFS / ZeroMount 补丁（SUSFS 先于 ZeroMount，遵循上游 50 → 60 顺序） ----------
 stage 3 "应用 SUSFS / ZeroMount 补丁（应用不干净立即中止）"
@@ -496,14 +564,23 @@ done < "$SCRIPT_DIR/selected.config"
 log "选中配置全部生效"
 
 if [ "$PREFLIGHT_ONLY" = "1" ]; then
-  # 编译探针：真编一个最小目标，证明当前 clang 能编 6.18 源码，
-  # 而不只是补丁与配置对齐；探针失败在此定位，不等完整编译才暴露。
-  log "预检编译探针：编译最小目标 init/version.o（验证 clang $clang_major 能编 6.18 源码）"
-  if ! make -C "$COMMON_DIR" O="$OUT_DIR" ARCH="$ARCH" LLVM=1 -j"$JOBS" init/version.o; then
-    die "预检编译探针失败：clang $clang_major 无法编译 6.18 源码的最小目标 init/version.o。先看上方第一个 error 定位（工具链版本/缺头文件/补丁破坏源码），修复后再跑完整编译"
-  fi
-  [ -f "$OUT_DIR/init/version.o" ] || die "预检编译探针未产出 init/version.o，中止"
-  log "预检编译探针通过：init/version.o 编译成功"
+  # 编译探针：真编最小目标 + 补丁代码目标，证明当前 clang 能编 6.18 源码，
+  # 且 SUSFS/ZeroMount 移植与 KernelSU 驱动代码本身能编过；
+  # 探针失败在此定位，不等完整编译才暴露。
+  probe_targets=("init/version.o")
+  [ "$ENABLE_SUSFS" = "1" ] && probe_targets+=("fs/susfs.o")
+  [ "$ENABLE_ZEROMOUNT" = "1" ] && probe_targets+=("fs/zeromount.o")
+  probe_targets+=("drivers/kernelsu/built-in.a")
+  probe_passed=""
+  for probe_target in "${probe_targets[@]}"; do
+    log "预检编译探针：编译 $probe_target（验证 clang $clang_major 能编 6.18 源码与补丁代码）"
+    if ! make -C "$COMMON_DIR" O="$OUT_DIR" ARCH="$ARCH" LLVM=1 -j"$JOBS" "$probe_target"; then
+      die "预检编译探针失败：目标 $probe_target 编译不过。先看上方第一个 error 定位（工具链版本/缺头文件/补丁移植语义错误/Kconfig 依赖），修复后再跑完整编译"
+    fi
+    [ -f "$OUT_DIR/$probe_target" ] || die "预检编译探针未产出 $probe_target，中止"
+    log "预检编译探针通过：$probe_target 编译成功"
+    probe_passed="${probe_passed:+$probe_passed,}$probe_target"
+  done
 
   mkdir -p "$DIST_PREFLIGHT_DIR"
   {
@@ -514,7 +591,7 @@ if [ "$PREFLIGHT_ONLY" = "1" ]; then
     echo "kernelsu=$KERNELSU_VERSION commit=$(git -C "$KSU_DIR" rev-parse HEAD)"
     echo "susfs=$SUSFS_VERSION branch=$SUSFS_BRANCH enable=$ENABLE_SUSFS"
     echo "zeromount_enable=$ENABLE_ZEROMOUNT symbol=$zm_symbol"
-    echo "clang_major=$clang_major probe=init/version.o result=pass"
+    echo "clang_major=$clang_major probe=$probe_passed result=pass"
     echo "preflight_time_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "project_fingerprint=$PROJECT_FINGERPRINT"
     echo "effective_fingerprint=$EFFECTIVE_FINGERPRINT"

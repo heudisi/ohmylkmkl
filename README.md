@@ -6,7 +6,7 @@
 
 > 本包只支持一加 16 / PYB110。其他机型不要使用。
 >
-> 编译包版本 `pack_version=2027.01.02-3`。更新时必须**整包覆盖上传**
+> 编译包版本 `pack_version=2027.01.02-4`。更新时必须**整包覆盖上传**
 > （`version.env`、`build-match.sh`、`.github/workflows/build-match.yml`
 > 同一批），不要分批只传单个文件：三处版本握手不一致时工作流和脚本都会
 > 直接中止，并提示整包覆盖。`flash.sh` / `verify.sh` 同样带版本握手，
@@ -22,7 +22,7 @@
 | 组件 | 锁定值 | 来源 |
 |---|---|---|
 | 内核 | ACK `android17-6.18` 分支，6.18.21，提交短哈希 `5489049a8442` | 原厂版本串中的 `g5489049a8442`；源码 `android.googlesource.com/kernel/common` |
-| KernelSU | `v3.3.2` 内置（非 LKM） | 官方仓库 `tiann/KernelSU` 发布标签 |
+| KernelSU | `v3.3.2` 内置（非 LKM），提交钉死前缀 `fdd2012b` | 官方仓库 `tiann/KernelSU`；checkout 标签后校验 HEAD 前缀，不一致中止 |
 | SUSFS | `v2.4.0` 社区移植，分支 `gki-android17-6.18` | `LingLuo17/susfs4ksu`（官方 SUSFS 尚无 6.18 分支） |
 | ZeroMount VFS | 60 号补丁 | `Enginex0/Super-Builders`；上游最高到 `android16-6.12`，6.18 为移植尝试 |
 
@@ -39,15 +39,17 @@ kmi-trim / susfs / zeromount-vfs`，手动钩子不使用（官方不支持，�
 2. 点 **Run workflow**，参数保持默认：`preflight_only=1`（快速预检）、
    SUSFS、ZeroMount 都启用，再点绿色按钮。
 3. 预检只需几分钟：验证源码锁定提交、SUSFS/ZeroMount 补丁能否干净应用、
-   `selected.config` 是否逐项生效，并真编一个最小目标（`init/version.o`）
-   作编译探针，证明 clang 能编 6.18 源码；不做完整编译，报告写到
+   `selected.config` 是否逐项生效，并真编编译探针（`init/version.o`，
+   按开关加编 `fs/susfs.o`、`fs/zeromount.o`，并编
+   `drivers/kernelsu/built-in.a`），证明 clang 能编 6.18 源码且
+   SUSFS/ZeroMount 移植与 KernelSU 驱动代码能编过；不做完整编译，报告写到
    `dist-preflight/`（不触碰 `dist/` 旧产物）。成功后在 **Artifacts**
    可下载预检产物（名字带运行号与包版本，如
-   `oneplus16-gki-6.18.21-preflight-r12-pack2027.01.02-3`，保留 14 天）。
+   `oneplus16-gki-6.18.21-preflight-r12-pack2027.01.02-4`，保留 14 天）。
 4. 预检通过后，再次 **Run workflow**，把 `preflight_only` 改为 `0`
    做完整编译（通常几十分钟，工作流超时上限 355 分钟）。
    成功后在运行页面下方 **Artifacts** 下载 dist 产物（名字带运行号与
-   包版本，如 `oneplus16-gki-6.18.21-dist-r13-pack2027.01.02-3`），
+   包版本，如 `oneplus16-gki-6.18.21-dist-r13-pack2027.01.02-4`），
    内含 `Image`、`.config`、`build-info.txt`、`build-manifest.txt`、`SHA256SUMS`
    （只列本次产物，旧产物在本地会被移走为 `dist-prev/`）。
 5. 失败时点开红色步骤看日志，日志里有 `[阶段 x/6]` 标记定位失败环节；
@@ -78,7 +80,8 @@ bash verify.sh
 ```
 
 先用 `PREFLIGHT_ONLY=1` 跑快速预检（源码锁定、补丁应用、配置生效、
-最小目标编译探针，几分钟；报告写 `dist-preflight/`，不删 `dist/` 旧产物），
+编译探针含 SUSFS/ZeroMount/KernelSU 目标，几分钟；报告写
+`dist-preflight/`，不删 `dist/` 旧产物），
 通过后再去掉该变量做完整编译（旧 `dist/` 产物移走为 `dist-prev/`，
 `SHA256SUMS` 只列本次产物）。全程日志 tee 到 `build.log`，
 并输出 `[阶段 x/6]` 标记。脚本启动时会校验版本握手：
@@ -92,7 +95,13 @@ bash verify.sh
 `KSU_VERSION`、`SUSFS_VERSION`/`SUSFS_BRANCH`/`SUSFS_COMMIT`、
 `ZEROMOUNT_COMMIT` 等实际输入：覆盖构建会重算**有效构建指纹**并把全部
 实际输入写入 `build-manifest.txt`，有效指纹与项目指纹不一致时明确标注
-覆盖项，不冒充项目默认配置。手改补丁清单 `selected.config` 或缺失身份
+覆盖项，不冒充项目默认配置。指纹已规范化：`kernel_commit` 统一截前
+12 位（短/全哈希等价），`selected.config` 身份哈希只按有效配置行计算
+（去注释/空行、按开关过滤/补齐），补丁清单按有效开关生成；覆盖构建
+（如关 ZeroMount 只编 SUSFS）的产物在空间对齐开关后指纹相等，可正常
+导入核对。`flash.sh` / `verify.sh` 的 manifest 与 SHA256SUMS 绑定所选
+镜像（`BOOT_IMG` / `IMAGE_FILE`）同目录，不再按固定路径找第一个，
+请把 `build-manifest.txt`、`SHA256SUMS` 与镜像放在同一目录。手改补丁清单 `selected.config` 或缺失身份
 文件（`version.env`/`selected.config`）会直接中止，改清单请在空间重新
 生成整包。
 
