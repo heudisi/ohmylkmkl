@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# pack_version=2027.01.02-5
+# pack_version=2027.01.02-6
 # 一加 16（PYB110）刷入脚本（默认只预演，不真刷）
 # 真刷条件（缺一不可）：
 #   1. FLASH_DRY_RUN=0
@@ -21,7 +21,7 @@ BOOT_IMG="${BOOT_IMG:-$DIST_DIR/boot.img}"
 # 全文件版本握手：本脚本 pack_version 必须与 version.env 一致（大写字段+小写标记），
 # 且 dist/build-manifest.txt 的 pack_version/目标/项目指纹必须与当前包一致，
 # 否则说明是新旧混搭或旧产物，拒绝继续。
-PACK_VERSION_SELF="2027.01.02-5"
+PACK_VERSION_SELF="2027.01.02-6"
 if [ "${PACK_VERSION:-}" != "$PACK_VERSION_SELF" ]; then
   printf '[flash] 错误：版本握手失败：本脚本 pack_version=%s，version.env PACK_VERSION=%s。仓库文件疑似混版，请整包覆盖上传后重试。\n' \
     "$PACK_VERSION_SELF" "${PACK_VERSION:-（缺失）}" >&2

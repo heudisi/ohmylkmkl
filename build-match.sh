@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# pack_version=2027.01.02-5
+# pack_version=2027.01.02-6
 # 一加 16（PYB110）GKI 内核编译脚本
 # 目标：ACK android17-6.18 / 6.18.21 + KernelSU v3.3.2 内置 + SUSFS v2.4.0 社区移植
 #       + ZeroMount VFS（上游 60 号补丁最高到 android16-6.12，6.18 为移植尝试）。
@@ -11,7 +11,7 @@ cd "$SCRIPT_DIR"
 
 # 全文件版本握手：脚本自身版本必须与 version.env 的 PACK_VERSION 一致，
 # 否则说明仓库文件是分批上传的混版，整包覆盖上传后再运行。
-PACK_VERSION_SELF="2027.01.02-5"
+PACK_VERSION_SELF="2027.01.02-6"
 # 本包补丁清单（selected.config）锁定哈希：改补丁清单必须从空间重新整包生成，
 # 不允许手改 selected.config 后仍冒充本项目指纹。
 EXPECTED_SELECTED_CONFIG_SHA256="78bdfba18b18cd09012c97515b4fb3f564ff32831eb2b5e63d5f6bbc6a13228f"
@@ -447,30 +447,43 @@ clean_tree "$COMMON_DIR"
 # clean_tree 只清工作区不移 HEAD；清理后复核，防止残留补丁串版。
 verify_kernel_checkout || die "清理源码树后校验失败，中止"
 
-log "获取 KernelSU $KERNELSU_VERSION"
+# SUSFS 组合锁定（真实预检运行 #2 已证实）：SUSFS 社区移植分支
+# gki-android17-6.18 已同步到 KernelSU main 提交 3881342（2026-12-31），
+# 其 10 号补丁针对该提交生成，对 v3.3.2 标签（fdd2012b，2026-12-12）
+# dry-run 无法干净应用。因此 SUSFS 开启且未覆盖 KernelSU 版本时，
+# KernelSU 锁定到 SUSFS 同步提交；SUSFS 关闭时仍用 v3.3.2 标签。
+KSU_TARGET_REF="$KERNELSU_VERSION"
+KSU_EXPECTED_HEAD_PREFIX="${KERNELSU_COMMIT_PREFIX:-fdd2012b}"
+if [ "$ENABLE_SUSFS" = "1" ] && [ -z "$OVERRIDE_KSU_VERSION" ]; then
+  KSU_TARGET_REF="${KERNELSU_SUSFS_COMMIT:-388134249f2d48c55478b9531755d6c87ce60047}"
+  KSU_EXPECTED_HEAD_PREFIX="$KSU_TARGET_REF"
+  log "SUSFS 已开启：KernelSU 锁定到 SUSFS 同步提交 $KSU_TARGET_REF（10 号补丁针对此提交，非 v3.3.2 标签）"
+fi
+log "获取 KernelSU $KSU_TARGET_REF"
 if [ -d "$KSU_DIR/.git" ]; then
   clean_tree "$KSU_DIR"
   git -C "$KSU_DIR" fetch --tags origin
-  git -C "$KSU_DIR" checkout -f "$KERNELSU_VERSION"
+  git -C "$KSU_DIR" fetch origin "$KSU_TARGET_REF" || die "拉取 KernelSU 目标 $KSU_TARGET_REF 失败，中止"
+  git -C "$KSU_DIR" checkout -f FETCH_HEAD
 else
-  git clone --branch "$KERNELSU_VERSION" --depth 1 "$KERNELSU_REPO" "$KSU_DIR"
+  git clone --depth 1 "$KERNELSU_REPO" "$KSU_DIR"
+  git -C "$KSU_DIR" fetch origin "$KSU_TARGET_REF" || die "拉取 KernelSU 目标 $KSU_TARGET_REF 失败，中止"
+  git -C "$KSU_DIR" checkout -f FETCH_HEAD
 fi
 clean_tree "$KSU_DIR"
-# KernelSU 钉死提交：v3.3.2 标签对应提交前缀 fdd2012b，checkout 后校验 HEAD，
-# 标签被移动或拉错版本时中止（不只钉标签）。覆盖到其他版本时不适用此钉。
 ksu_head="$(git -C "$KSU_DIR" rev-parse HEAD)"
 log "KernelSU HEAD：$ksu_head"
-if [ "$KERNELSU_VERSION" = "v3.3.2" ]; then
+if [ -z "$OVERRIDE_KSU_VERSION" ]; then
   case "$ksu_head" in
-    "${KERNELSU_COMMIT_PREFIX:-fdd2012b}"*)
-      log "KernelSU 提交钉校验通过：HEAD 前缀 ${KERNELSU_COMMIT_PREFIX:-fdd2012b}"
+    "$KSU_EXPECTED_HEAD_PREFIX"*)
+      log "KernelSU 提交钉校验通过：HEAD 前缀 $KSU_EXPECTED_HEAD_PREFIX"
       ;;
     *)
-      die "KernelSU v3.3.2 提交钉校验失败：期望 HEAD 前缀 ${KERNELSU_COMMIT_PREFIX:-fdd2012b}，实际 $ksu_head。标签可能被移动或拉取了错误版本，中止"
+      die "KernelSU 提交钉校验失败：期望 HEAD 前缀 $KSU_EXPECTED_HEAD_PREFIX，实际 $ksu_head。中止"
       ;;
   esac
 else
-  log "警告：KernelSU 版本被覆盖为 $KERNELSU_VERSION，v3.3.2 提交钉（fdd2012b）不适用，未校验提交"
+  log "警告：KernelSU 版本被覆盖为 $KERNELSU_VERSION，提交钉不适用，未校验提交"
 fi
 
 # ---------- 阶段 3：SUSFS / ZeroMount 补丁（SUSFS 先于 ZeroMount，遵循上游 50 → 60 顺序） ----------
@@ -478,22 +491,27 @@ stage 3 "应用 SUSFS / ZeroMount 补丁（应用不干净立即中止）"
 apply_patch_strict() {
   local dir="$1" patch_file="$2" label="$3"
   log "应用补丁：$label（$(basename "$patch_file")）"
-  if ! (cd "$dir" && patch -p1 --dry-run --fuzz=0 --batch < "$patch_file" >/dev/null); then
-    die "$label 补丁无法干净应用（dry-run 失败），中止，不产出半成品内核：$patch_file"
+  local dry_out
+  if ! dry_out="$(cd "$dir" && patch -p1 --dry-run --fuzz=0 --batch < "$patch_file" 2>&1)"; then
+    log "$label 补丁 dry-run 拒绝详情（失败文件与 hunk）："
+    printf '%s\n' "$dry_out" | grep -E '^(checking file|Hunk .* FAILED|.*out of .* hunks? FAILED|patching file|Reversed|Skipping patch)' >&2 || printf '%s\n' "$dry_out" | tail -n 50 >&2
+    die "$label 补丁无法干净应用（dry-run 失败，详情见上），中止，不产出半成品内核：$patch_file"
   fi
   (cd "$dir" && patch -p1 --fuzz=0 --batch < "$patch_file" >/dev/null)
   if find "$dir" -name '*.rej' -print -quit | grep -q .; then
-    die "$label 补丁产生 .rej 拒绝文件，中止"
+    find "$dir" -name '*.rej' >&2
+    die "$label 补丁产生 .rej 拒绝文件（见上），中止"
   fi
 }
 
 if [ "$ENABLE_SUSFS" = "1" ]; then
   log "获取 SUSFS $SUSFS_VERSION 社区移植（$SUSFS_BRANCH）"
   clone_or_update "$SUSFS_REPO" "$SUSFS_DIR" "$SUSFS_BRANCH"
-  if [ -n "$SUSFS_COMMIT" ]; then
-    git -C "$SUSFS_DIR" fetch origin "$SUSFS_COMMIT" || die "按 SHA 拉取 SUSFS 提交 $SUSFS_COMMIT 失败，中止"
-    git -C "$SUSFS_DIR" checkout -f FETCH_HEAD
-  fi
+  # SUSFS 钉死与 KernelSU 3881342 同步的提交，避免分支浮动导致 10 号补丁再次错位。
+  SUSFS_EFFECTIVE_COMMIT="${SUSFS_COMMIT:-${SUSFS_COMMIT_PIN:-4018fb4a9c9698b5ae616d638a817799fec70f7d}}"
+  git -C "$SUSFS_DIR" fetch origin "$SUSFS_EFFECTIVE_COMMIT" || die "按 SHA 拉取 SUSFS 提交 $SUSFS_EFFECTIVE_COMMIT 失败，中止"
+  git -C "$SUSFS_DIR" checkout -f FETCH_HEAD
+  log "SUSFS HEAD：$(git -C "$SUSFS_DIR" rev-parse HEAD)"
   clean_tree "$SUSFS_DIR"
 
   susfs_50="$(find "$SUSFS_DIR/kernel_patches" -maxdepth 1 -name '50_add_susfs_in_gki-android17-6.18.patch' -print -quit)"

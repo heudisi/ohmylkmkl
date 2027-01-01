@@ -6,14 +6,14 @@
 
 > 本包只支持一加 16 / PYB110。其他机型不要使用。
 >
-> 编译包版本 `pack_version=2027.01.02-5`。更新时必须**整包覆盖上传**
+> 编译包版本 `pack_version=2027.01.02-6`。更新时必须**整包覆盖上传**
 > （`version.env`、`build-match.sh`、`.github/workflows/build-match.yml`
 > 同一批），不要分批只传单个文件：三处版本握手不一致时工作流和脚本都会
 > 直接中止，并提示整包覆盖。`flash.sh` / `verify.sh` 同样带版本握手，
 > 并核对 `dist/build-manifest.txt` 的包版本、目标版本串与项目指纹，
 > 旧产物或不匹配产物直接拒绝。
 >
-> ℹ️ pack `2027.01.02-5` 修复真实预检运行 #1 的失败：锁定提交
+> ℹ️ pack `2027.01.02-6` 修复真实预检运行 #1 的失败：锁定提交
 > `5489049a8442` 不在 `android17-6.18` 主分支历史中，按主分支/SHA
 > 拉取必然找不到。经查 AOSP GKI 发布页，该提交是 6.18.21 June 2026
 > 发布分支 `android17-6.18-2026-06` 的 r73 标签
@@ -22,6 +22,15 @@
 > Makefile 版本 6.18.21，标签失败才回退主分支 + SHA 路径；
 > manifest 记录标签、发布分支、获取方式与实际 HEAD。更新仍须
 > **整包覆盖上传**（含工作流），不要只传单个文件。
+>
+> ℹ️ pack `2027.01.02-6` 另修复真实预检运行 #2 的失败：源码标签拉取
+> 与 KernelSU v3.3.2 校验均通过，但 SUSFS 10 号补丁 dry-run 失败。
+> 根因是 SUSFS 社区移植分支已同步到 KernelSU main 提交 `3881342`
+> （2026-12-31），10 号补丁针对该提交生成，与 v3.3.2 标签
+> （`fdd2012b`，2026-12-12）错位。现 SUSFS 开启时 KernelSU 锁定
+> `388134249f2d48c55478b9531755d6c87ce60047`、SUSFS 钉死
+> `4018fb4a9c9698b5ae616d638a817799fec70f7d`；SUSFS 关闭时仍用
+> v3.3.2。补丁 dry-run 失败时日志会列出失败文件与 hunk。
 >
 > ⚠️ 仓库是**公开**的：不要把原厂 `boot.img` / `init_boot.img` 模板
 > （如 `boot-template.img`）提交到仓库，`.gitignore` 已忽略 `*.img`，
@@ -55,11 +64,11 @@ kmi-trim / susfs / zeromount-vfs`，手动钩子不使用（官方不支持，�
    SUSFS/ZeroMount 移植与 KernelSU 驱动代码能编过；不做完整编译，报告写到
    `dist-preflight/`（不触碰 `dist/` 旧产物）。成功后在 **Artifacts**
    可下载预检产物（名字带运行号与包版本，如
-   `oneplus16-gki-6.18.21-preflight-r12-pack2027.01.02-5`，保留 14 天）。
+   `oneplus16-gki-6.18.21-preflight-r12-pack2027.01.02-6`，保留 14 天）。
 4. 预检通过后，再次 **Run workflow**，把 `preflight_only` 改为 `0`
    做完整编译（通常几十分钟，工作流超时上限 355 分钟）。
    成功后在运行页面下方 **Artifacts** 下载 dist 产物（名字带运行号与
-   包版本，如 `oneplus16-gki-6.18.21-dist-r13-pack2027.01.02-5`），
+   包版本，如 `oneplus16-gki-6.18.21-dist-r13-pack2027.01.02-6`），
    内含 `Image`、`.config`、`build-info.txt`、`build-manifest.txt`、`SHA256SUMS`
    （只列本次产物，旧产物在本地会被移走为 `dist-prev/`）。
 5. 失败时点开红色步骤看日志，日志里有 `[阶段 x/6]` 标记定位失败环节；
