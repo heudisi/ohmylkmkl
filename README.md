@@ -6,12 +6,22 @@
 
 > 本包只支持一加 16 / PYB110。其他机型不要使用。
 >
-> 编译包版本 `pack_version=2027.01.02-4`。更新时必须**整包覆盖上传**
+> 编译包版本 `pack_version=2027.01.02-5`。更新时必须**整包覆盖上传**
 > （`version.env`、`build-match.sh`、`.github/workflows/build-match.yml`
 > 同一批），不要分批只传单个文件：三处版本握手不一致时工作流和脚本都会
 > 直接中止，并提示整包覆盖。`flash.sh` / `verify.sh` 同样带版本握手，
 > 并核对 `dist/build-manifest.txt` 的包版本、目标版本串与项目指纹，
 > 旧产物或不匹配产物直接拒绝。
+>
+> ℹ️ pack `2027.01.02-5` 修复真实预检运行 #1 的失败：锁定提交
+> `5489049a8442` 不在 `android17-6.18` 主分支历史中，按主分支/SHA
+> 拉取必然找不到。经查 AOSP GKI 发布页，该提交是 6.18.21 June 2026
+> 发布分支 `android17-6.18-2026-06` 的 r73 标签
+> `android17-6.18-2026-06_r73`（SHA 前缀 `5489049a844229f181e7`，
+> 2026-11-10）。脚本现优先按标签 depth=1 拉取并校验 HEAD 前缀与
+> Makefile 版本 6.18.21，标签失败才回退主分支 + SHA 路径；
+> manifest 记录标签、发布分支、获取方式与实际 HEAD。更新仍须
+> **整包覆盖上传**（含工作流），不要只传单个文件。
 >
 > ⚠️ 仓库是**公开**的：不要把原厂 `boot.img` / `init_boot.img` 模板
 > （如 `boot-template.img`）提交到仓库，`.gitignore` 已忽略 `*.img`，
@@ -21,7 +31,7 @@
 
 | 组件 | 锁定值 | 来源 |
 |---|---|---|
-| 内核 | ACK `android17-6.18` 分支，6.18.21，提交短哈希 `5489049a8442` | 原厂版本串中的 `g5489049a8442`；源码 `android.googlesource.com/kernel/common` |
+| 内核 | 6.18.21，发布分支 `android17-6.18-2026-06` 的 r73 标签 `android17-6.18-2026-06_r73`，提交短哈希 `5489049a8442` | 原厂版本串中的 `g5489049a8442`；源码 `android.googlesource.com/kernel/common`，优先按标签 depth=1 拉取 |
 | KernelSU | `v3.3.2` 内置（非 LKM），提交钉死前缀 `fdd2012b` | 官方仓库 `tiann/KernelSU`；checkout 标签后校验 HEAD 前缀，不一致中止 |
 | SUSFS | `v2.4.0` 社区移植，分支 `gki-android17-6.18` | `LingLuo17/susfs4ksu`（官方 SUSFS 尚无 6.18 分支） |
 | ZeroMount VFS | 60 号补丁 | `Enginex0/Super-Builders`；上游最高到 `android16-6.12`，6.18 为移植尝试 |
@@ -45,11 +55,11 @@ kmi-trim / susfs / zeromount-vfs`，手动钩子不使用（官方不支持，�
    SUSFS/ZeroMount 移植与 KernelSU 驱动代码能编过；不做完整编译，报告写到
    `dist-preflight/`（不触碰 `dist/` 旧产物）。成功后在 **Artifacts**
    可下载预检产物（名字带运行号与包版本，如
-   `oneplus16-gki-6.18.21-preflight-r12-pack2027.01.02-4`，保留 14 天）。
+   `oneplus16-gki-6.18.21-preflight-r12-pack2027.01.02-5`，保留 14 天）。
 4. 预检通过后，再次 **Run workflow**，把 `preflight_only` 改为 `0`
    做完整编译（通常几十分钟，工作流超时上限 355 分钟）。
    成功后在运行页面下方 **Artifacts** 下载 dist 产物（名字带运行号与
-   包版本，如 `oneplus16-gki-6.18.21-dist-r13-pack2027.01.02-4`），
+   包版本，如 `oneplus16-gki-6.18.21-dist-r13-pack2027.01.02-5`），
    内含 `Image`、`.config`、`build-info.txt`、`build-manifest.txt`、`SHA256SUMS`
    （只列本次产物，旧产物在本地会被移走为 `dist-prev/`）。
 5. 失败时点开红色步骤看日志，日志里有 `[阶段 x/6]` 标记定位失败环节；
@@ -115,7 +125,7 @@ bash verify.sh
 - 编译后校验 Image 版本串与目标完全一致才产出 `dist/`，
   并写入 `build-manifest.txt`（项目/有效指纹、覆盖项、全部实际输入、
   解析后的各仓库提交）；预检同样在 `dist-preflight/` 写 manifest。
-- 锁定提交不在分支历史时，脚本会按 SHA 直接拉取厂商提交再 checkout。
+- 锁定提交不在主分支历史中：脚本优先按发布标签 `android17-6.18-2026-06_r73` depth=1 拉取并校验 HEAD 前缀 `5489049a8442` 与 Makefile 版本 6.18.21；标签拉取失败才回退主分支 + SHA 路径，都失败才中止。
 
 ## 刷机前必须知道
 

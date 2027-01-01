@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# pack_version=2027.01.02-4
+# pack_version=2027.01.02-5
 # 一加 16（PYB110）GKI 内核编译脚本
 # 目标：ACK android17-6.18 / 6.18.21 + KernelSU v3.3.2 内置 + SUSFS v2.4.0 社区移植
 #       + ZeroMount VFS（上游 60 号补丁最高到 android16-6.12，6.18 为移植尝试）。
@@ -11,7 +11,7 @@ cd "$SCRIPT_DIR"
 
 # 全文件版本握手：脚本自身版本必须与 version.env 的 PACK_VERSION 一致，
 # 否则说明仓库文件是分批上传的混版，整包覆盖上传后再运行。
-PACK_VERSION_SELF="2027.01.02-4"
+PACK_VERSION_SELF="2027.01.02-5"
 # 本包补丁清单（selected.config）锁定哈希：改补丁清单必须从空间重新整包生成，
 # 不允许手改 selected.config 后仍冒充本项目指纹。
 EXPECTED_SELECTED_CONFIG_SHA256="78bdfba18b18cd09012c97515b4fb3f564ff32831eb2b5e63d5f6bbc6a13228f"
@@ -29,6 +29,8 @@ done
 OVERRIDE_TARGET_UNAME="${TARGET_UNAME:-}"
 OVERRIDE_KERNEL_VERSION="${KERNEL_VERSION:-}"
 OVERRIDE_KERNEL_COMMIT="${KERNEL_COMMIT:-}"
+OVERRIDE_KERNEL_TAG="${KERNEL_TAG:-}"
+OVERRIDE_KERNEL_RELEASE_BRANCH="${KERNEL_RELEASE_BRANCH:-}"
 OVERRIDE_LOCALVERSION="${LOCALVERSION:-}"
 OVERRIDE_KSU_VERSION="${KSU_VERSION:-${KERNELSU_VERSION:-}}"
 OVERRIDE_SUSFS_VERSION="${SUSFS_VERSION:-}"
@@ -80,6 +82,17 @@ fi
 if [ -n "$OVERRIDE_KERNEL_COMMIT" ] && [ "$OVERRIDE_KERNEL_COMMIT" != "$KERNEL_COMMIT" ]; then
   KERNEL_COMMIT="$OVERRIDE_KERNEL_COMMIT"; note_override KERNEL_COMMIT "$KERNEL_COMMIT"
 fi
+KERNEL_TAG="${KERNEL_TAG:-}"
+KERNEL_RELEASE_BRANCH="${KERNEL_RELEASE_BRANCH:-}"
+if [ -n "$OVERRIDE_KERNEL_TAG" ] && [ "$OVERRIDE_KERNEL_TAG" != "$KERNEL_TAG" ]; then
+  KERNEL_TAG="$OVERRIDE_KERNEL_TAG"; note_override KERNEL_TAG "$KERNEL_TAG"
+fi
+if [ -n "$OVERRIDE_KERNEL_RELEASE_BRANCH" ] && [ "$OVERRIDE_KERNEL_RELEASE_BRANCH" != "$KERNEL_RELEASE_BRANCH" ]; then
+  KERNEL_RELEASE_BRANCH="$OVERRIDE_KERNEL_RELEASE_BRANCH"; note_override KERNEL_RELEASE_BRANCH "$KERNEL_RELEASE_BRANCH"
+fi
+# 源码实际获取方式（阶段 2 填写，写入 manifest）
+KERNEL_SOURCE_METHOD="unknown"
+KERNEL_SOURCE_REF="unknown"
 if [ -n "$OVERRIDE_LOCALVERSION" ] && [ "$OVERRIDE_LOCALVERSION" != "$LOCALVERSION" ]; then
   LOCALVERSION="$OVERRIDE_LOCALVERSION"; note_override LOCALVERSION "$LOCALVERSION"
 fi
@@ -232,6 +245,11 @@ write_manifest() {
     echo "kernel_branch=$KERNEL_BRANCH"
     echo "kernel_commit_requested=$KERNEL_COMMIT"
     echo "kernel_commit_resolved=$(git -C "$COMMON_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
+    echo "kernel_tag=${KERNEL_TAG:-none}"
+    echo "kernel_release_branch=${KERNEL_RELEASE_BRANCH:-none}"
+    echo "kernel_source_method=${KERNEL_SOURCE_METHOD:-unknown}"
+    echo "kernel_source_ref=${KERNEL_SOURCE_REF:-unknown}"
+    echo "kernel_head=$(git -C "$COMMON_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
     echo "localversion=$LOCALVERSION"
     echo "kernelsu_version=$KERNELSU_VERSION"
     echo "kernelsu_commit_resolved=$(git -C "$KSU_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
@@ -344,30 +362,90 @@ clone_or_update() {
   fi
 }
 
-stage 2 "获取源码并校验锁定提交（ACK $KERNEL_BRANCH / $KERNEL_COMMIT，KernelSU $KERNELSU_VERSION）"
-log "获取 ACK 内核源码（分支 $KERNEL_BRANCH，锁定提交 $KERNEL_COMMIT）"
-clone_or_update "$KERNEL_REPO" "$COMMON_DIR" "$KERNEL_BRANCH"
-if git -C "$COMMON_DIR" rev-parse --verify --quiet "${KERNEL_COMMIT}^{commit}" >/dev/null; then
-  git -C "$COMMON_DIR" checkout -f "$KERNEL_COMMIT"
-else
-  log "本地未找到锁定提交，尝试按短哈希在分支历史中查找"
-  found="$(git -C "$COMMON_DIR" rev-list "origin/$KERNEL_BRANCH" 2>/dev/null | grep -m1 "^$KERNEL_COMMIT" || true)"
-  if [ -z "$found" ]; then
-    # 厂商提交可能不在分支历史里：按 SHA 直接拉取再 checkout。
-    log "分支历史中未找到 $KERNEL_COMMIT，尝试按 SHA 拉取"
-    if git -C "$COMMON_DIR" fetch origin "$KERNEL_COMMIT" 2>/dev/null; then
-      found="$(git -C "$COMMON_DIR" rev-parse FETCH_HEAD)"
+stage 2 "获取源码并校验锁定提交（ACK 标签 ${KERNEL_TAG:-无} / $KERNEL_COMMIT，KernelSU $KERNELSU_VERSION）"
+
+# 校验当前 COMMON_DIR 的 HEAD 前缀与 Makefile 版本是否与锁定值一致。
+verify_kernel_checkout() {
+  local head kver
+  head="$(git -C "$COMMON_DIR" rev-parse HEAD 2>/dev/null || true)"
+  [ -n "$head" ] || return 1
+  case "$head" in
+    "${KERNEL_COMMIT:0:12}"*) ;;
+    *) log "HEAD 前缀不匹配：期望 ${KERNEL_COMMIT:0:12}，实际 $head"; return 1 ;;
+  esac
+  [ -f "$COMMON_DIR/Makefile" ] || { log "源码树缺 Makefile"; return 1; }
+  kver="$(awk -F' *= *' '/^VERSION =/{v=$2} /^PATCHLEVEL =/{p=$2} /^SUBLEVEL =/{s=$2} END{printf "%s.%s.%s", v, p, s}' "$COMMON_DIR/Makefile")"
+  if [ "$kver" != "$KERNEL_VERSION" ]; then
+    log "Makefile 版本不匹配：期望 $KERNEL_VERSION，实际 $kver"
+    return 1
+  fi
+  log "源码校验通过：HEAD=$head，Makefile 版本 $kver"
+  return 0
+}
+
+# 优先按发布标签拉取：锁定提交 5489049a8442 不在 android17-6.18 主分支
+# 历史中，而是发布分支 android17-6.18-2026-06 的 r73 标签
+# android17-6.18-2026-06_r73。按标签 depth=1 拉取后校验 HEAD 前缀
+# 与 Makefile 版本；任一步失败返回非零，由调用方回退主分支 + SHA 路径。
+fetch_kernel_by_tag() {
+  [ -n "${KERNEL_TAG:-}" ] || { log "未配置 KERNEL_TAG，跳过标签拉取"; return 1; }
+  log "优先按发布标签拉取 ACK 源码：$KERNEL_TAG（发布分支 ${KERNEL_RELEASE_BRANCH:-未知}，锁定提交 $KERNEL_COMMIT）"
+  if [ -d "$COMMON_DIR/.git" ]; then
+    clean_tree "$COMMON_DIR"
+    if ! git -C "$COMMON_DIR" fetch --depth=1 origin "refs/tags/$KERNEL_TAG:refs/tags/$KERNEL_TAG"; then
+      log "按标签 fetch 失败：$KERNEL_TAG"
+      return 1
+    fi
+    if ! git -C "$COMMON_DIR" checkout -f "$KERNEL_TAG"; then
+      log "checkout 标签失败：$KERNEL_TAG"
+      return 1
+    fi
+  else
+    if ! git clone --branch "$KERNEL_TAG" --depth 1 --single-branch --filter=blob:none "$KERNEL_REPO" "$COMMON_DIR"; then
+      log "按标签 clone 失败：$KERNEL_TAG"
+      return 1
     fi
   fi
-  [ -n "$found" ] || die "在 $KERNEL_BRANCH 分支中找不到锁定提交 $KERNEL_COMMIT，按 SHA 拉取也失败，无法保证与原厂 6.18.21 完全匹配，中止"
-  git -C "$COMMON_DIR" checkout -f "$found"
+  verify_kernel_checkout
+}
+
+if fetch_kernel_by_tag; then
+  KERNEL_SOURCE_METHOD="tag"
+  KERNEL_SOURCE_REF="$KERNEL_TAG"
+  log "已按发布标签获取源码：$KERNEL_TAG"
+else
+  log "标签拉取未成功，回退原路径：主分支 $KERNEL_BRANCH + 锁定提交 $KERNEL_COMMIT"
+  # 标签浅克隆失败可能留下浅仓库/残缺目录：浅仓库无法可靠走分支历史查找，
+  # 移除后按原路径完整克隆；已有完整仓库则保留复用。
+  if [ -d "$COMMON_DIR" ] && [ ! -d "$COMMON_DIR/.git" ]; then
+    log "移除残缺源码目录后重新克隆：$COMMON_DIR"
+    rm -rf "$COMMON_DIR"
+  elif [ -d "$COMMON_DIR/.git" ] && [ "$(git -C "$COMMON_DIR" rev-parse --is-shallow-repository 2>/dev/null || echo false)" = "true" ]; then
+    log "移除标签浅克隆后按主分支重新克隆：$COMMON_DIR"
+    rm -rf "$COMMON_DIR"
+  fi
+  clone_or_update "$KERNEL_REPO" "$COMMON_DIR" "$KERNEL_BRANCH"
+  if git -C "$COMMON_DIR" rev-parse --verify --quiet "${KERNEL_COMMIT}^{commit}" >/dev/null; then
+    git -C "$COMMON_DIR" checkout -f "$KERNEL_COMMIT"
+  else
+    log "本地未找到锁定提交，尝试按短哈希在分支历史中查找"
+    found="$(git -C "$COMMON_DIR" rev-list "origin/$KERNEL_BRANCH" 2>/dev/null | grep -m1 "^$KERNEL_COMMIT" || true)"
+    if [ -z "$found" ]; then
+      log "分支历史中未找到 $KERNEL_COMMIT，尝试按 SHA 拉取"
+      if git -C "$COMMON_DIR" fetch origin "$KERNEL_COMMIT" 2>/dev/null; then
+        found="$(git -C "$COMMON_DIR" rev-parse FETCH_HEAD)"
+      fi
+    fi
+    [ -n "$found" ] || die "标签 ${KERNEL_TAG:-（未配置）} 拉取失败，且在 $KERNEL_BRANCH 分支中找不到锁定提交 $KERNEL_COMMIT、按 SHA 拉取也失败，无法保证与原厂 6.18.21 完全匹配，中止"
+    git -C "$COMMON_DIR" checkout -f "$found"
+  fi
+  verify_kernel_checkout || die "回退路径源码校验失败：HEAD 前缀或 Makefile 版本与锁定值（$KERNEL_COMMIT / $KERNEL_VERSION）不一致，中止"
+  KERNEL_SOURCE_METHOD="branch+sha"
+  KERNEL_SOURCE_REF="$KERNEL_BRANCH@$KERNEL_COMMIT"
 fi
 clean_tree "$COMMON_DIR"
-
-# 校验源码版本确为 6.18.21
-kver="$(awk -F' *= *' '/^VERSION =/{v=$2} /^PATCHLEVEL =/{p=$2} /^SUBLEVEL =/{s=$2} END{printf "%s.%s.%s", v, p, s}' "$COMMON_DIR/Makefile")"
-log "内核源码版本：$kver（目标 $KERNEL_VERSION）"
-[ "$kver" = "$KERNEL_VERSION" ] || die "源码版本 $kver 与目标 $KERNEL_VERSION 不一致，中止"
+# clean_tree 只清工作区不移 HEAD；清理后复核，防止残留补丁串版。
+verify_kernel_checkout || die "清理源码树后校验失败，中止"
 
 log "获取 KernelSU $KERNELSU_VERSION"
 if [ -d "$KSU_DIR/.git" ]; then
@@ -588,6 +666,7 @@ if [ "$PREFLIGHT_ONLY" = "1" ]; then
     echo "device=$DEVICE_MODEL android=$ANDROID_VERSION arch=$ARCH page_size=$PAGE_SIZE"
     echo "target_uname=$TARGET_UNAME"
     echo "kernel_commit=$(git -C "$COMMON_DIR" rev-parse HEAD)"
+    echo "kernel_tag=${KERNEL_TAG:-none} release_branch=${KERNEL_RELEASE_BRANCH:-none} source_method=$KERNEL_SOURCE_METHOD source_ref=$KERNEL_SOURCE_REF"
     echo "kernelsu=$KERNELSU_VERSION commit=$(git -C "$KSU_DIR" rev-parse HEAD)"
     echo "susfs=$SUSFS_VERSION branch=$SUSFS_BRANCH enable=$ENABLE_SUSFS"
     echo "zeromount_enable=$ENABLE_ZEROMOUNT symbol=$zm_symbol"
@@ -642,6 +721,7 @@ cp -f "$SCRIPT_DIR/version.env" "$DIST_DIR/version.env"
   echo "device=$DEVICE_MODEL android=$ANDROID_VERSION arch=$ARCH page_size=$PAGE_SIZE"
   echo "target_uname=$TARGET_UNAME"
   echo "kernel_commit=$(git -C "$COMMON_DIR" rev-parse HEAD)"
+  echo "kernel_tag=${KERNEL_TAG:-none} release_branch=${KERNEL_RELEASE_BRANCH:-none} source_method=$KERNEL_SOURCE_METHOD source_ref=$KERNEL_SOURCE_REF"
   echo "kernelsu=$KERNELSU_VERSION commit=$(git -C "$KSU_DIR" rev-parse HEAD)"
   echo "susfs=$SUSFS_VERSION branch=$SUSFS_BRANCH enable=$ENABLE_SUSFS"
   echo "zeromount_enable=$ENABLE_ZEROMOUNT symbol=$zm_symbol"
