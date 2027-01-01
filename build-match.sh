@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# pack_version=2027.01.02-6
+# pack_version=2027.01.02-7
 # 一加 16（PYB110）GKI 内核编译脚本
 # 目标：ACK android17-6.18 / 6.18.21 + KernelSU v3.3.2 内置 + SUSFS v2.4.0 社区移植
-#       + ZeroMount VFS（上游 60 号补丁最高到 android16-6.12，6.18 为移植尝试）。
+#       + ZeroMount VFS（包内 patches/60_zeromount-6.18.patch 为 6.12 上游补丁的 6.18 重写版）。
 # 任一补丁应用不干净、任一选中配置未生效，立即中止，不产出半成品内核。
 set -euo pipefail
 
@@ -11,7 +11,7 @@ cd "$SCRIPT_DIR"
 
 # 全文件版本握手：脚本自身版本必须与 version.env 的 PACK_VERSION 一致，
 # 否则说明仓库文件是分批上传的混版，整包覆盖上传后再运行。
-PACK_VERSION_SELF="2027.01.02-6"
+PACK_VERSION_SELF="2027.01.02-7"
 # 本包补丁清单（selected.config）锁定哈希：改补丁清单必须从空间重新整包生成，
 # 不允许手改 selected.config 后仍冒充本项目指纹。
 EXPECTED_SELECTED_CONFIG_SHA256="78bdfba18b18cd09012c97515b4fb3f564ff32831eb2b5e63d5f6bbc6a13228f"
@@ -535,6 +535,14 @@ fi
 
 # ---------- ZeroMount VFS 补丁 ----------
 if [ "$ENABLE_ZEROMOUNT" = "1" ]; then
+  # 优先使用包内 6.18 重写补丁（运行 #3 证实 6.12 原补丁无法干净应用）；
+  # 仅当用户显式覆盖 ZEROMOUNT_COMMIT 时才走上游仓库路径。
+  zm_patch=""
+  if [ -z "$ZEROMOUNT_COMMIT" ] && [ -f "$SCRIPT_DIR/patches/60_zeromount-6.18.patch" ]; then
+    zm_patch="$SCRIPT_DIR/patches/60_zeromount-6.18.patch"
+    log "使用包内 ZeroMount 6.18 重写补丁：patches/60_zeromount-6.18.patch"
+  fi
+  if [ -z "$zm_patch" ]; then
   log "获取 ZeroMount 上游补丁仓库（Enginex0/Super-Builders）"
   if [ -d "$ZM_DIR/.git" ]; then
     clean_tree "$ZM_DIR"
@@ -549,7 +557,6 @@ if [ "$ENABLE_ZEROMOUNT" = "1" ]; then
   fi
   clean_tree "$ZM_DIR"
 
-  zm_patch=""
   if [ -d "$ZM_DIR/android17-6.18" ]; then
     zm_patch="$(find "$ZM_DIR/android17-6.18" -name '60_zeromount*.patch' | sort | head -n 1)"
     [ -n "$zm_patch" ] && log "找到上游 android17-6.18 的 ZeroMount 60 号补丁"
@@ -559,8 +566,9 @@ if [ "$ENABLE_ZEROMOUNT" = "1" ]; then
     zm_patch="$(find "$ZM_DIR/$ZEROMOUNT_FALLBACK_DIR" -name '60_zeromount*.patch' 2>/dev/null | sort | head -n 1 || true)"
     [ -n "$zm_patch" ] || die "ZeroMount 上游找不到可用的 60 号补丁，中止"
   fi
-  # 移植必须干净应用：dry-run 失败直接中止，绝不带半截补丁编译。
-  apply_patch_strict "$COMMON_DIR" "$zm_patch" "ZeroMount 60 号 VFS（移植）"
+  fi
+  # 必须干净应用：dry-run 失败直接中止并输出失败 hunk，绝不带半截补丁编译。
+  apply_patch_strict "$COMMON_DIR" "$zm_patch" "ZeroMount 60 号 VFS（6.18 重写）"
 fi
 
 # ---------- 阶段 4：KernelSU 内置注入与配置逐项校验 ----------

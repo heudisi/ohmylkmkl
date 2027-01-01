@@ -6,14 +6,14 @@
 
 > 本包只支持一加 16 / PYB110。其他机型不要使用。
 >
-> 编译包版本 `pack_version=2027.01.02-6`。更新时必须**整包覆盖上传**
+> 编译包版本 `pack_version=2027.01.02-7`。更新时必须**整包覆盖上传**
 > （`version.env`、`build-match.sh`、`.github/workflows/build-match.yml`
 > 同一批），不要分批只传单个文件：三处版本握手不一致时工作流和脚本都会
 > 直接中止，并提示整包覆盖。`flash.sh` / `verify.sh` 同样带版本握手，
 > 并核对 `dist/build-manifest.txt` 的包版本、目标版本串与项目指纹，
 > 旧产物或不匹配产物直接拒绝。
 >
-> ℹ️ pack `2027.01.02-6` 修复真实预检运行 #1 的失败：锁定提交
+> ℹ️ pack `2027.01.02-5` 修复真实预检运行 #1 的失败：锁定提交
 > `5489049a8442` 不在 `android17-6.18` 主分支历史中，按主分支/SHA
 > 拉取必然找不到。经查 AOSP GKI 发布页，该提交是 6.18.21 June 2026
 > 发布分支 `android17-6.18-2026-06` 的 r73 标签
@@ -31,6 +31,18 @@
 > `388134249f2d48c55478b9531755d6c87ce60047`、SUSFS 钉死
 > `4018fb4a9c9698b5ae616d638a817799fec70f7d`；SUSFS 关闭时仍用
 > v3.3.2。补丁 dry-run 失败时日志会列出失败文件与 hunk。
+>
+> ℹ️ pack `2027.01.02-7` 修复真实预检运行 #3 的失败：源码标签、
+> KernelSU、SUSFS 10 号与 50 号补丁均已通过，失败在 ZeroMount
+> 60 号补丁——上游最高只到 android16-6.12，6.12 原补丁无法在
+> 6.18.21（已应用 SUSFS 50）上干净应用。本包新增自带重写补丁
+> `patches/60_zeromount-6.18.patch`：按 6.18 实际上下文重写
+> （readdir 改用 CLASS(fd_pos) 结构、task_mmu/stat 钩子移到
+> 6.18 对应位置），功能语义与上游一致，脚本优先使用包内补丁，
+> 不再直接套 6.12 原补丁；应用不干净仍立即中止并输出失败 hunk。
+> 本地已验证该补丁对 r73 + SUSFS 50 源码树 fuzz=0 干净应用；
+> 编译探针（fs/zeromount.o 等）与真机可用性仍待 Actions 预检
+> 与刷入验证。更新须整包覆盖上传（含 `patches/` 目录与工作流）。
 >
 > ⚠️ 仓库是**公开**的：不要把原厂 `boot.img` / `init_boot.img` 模板
 > （如 `boot-template.img`）提交到仓库，`.gitignore` 已忽略 `*.img`，
@@ -64,11 +76,11 @@ kmi-trim / susfs / zeromount-vfs`，手动钩子不使用（官方不支持，�
    SUSFS/ZeroMount 移植与 KernelSU 驱动代码能编过；不做完整编译，报告写到
    `dist-preflight/`（不触碰 `dist/` 旧产物）。成功后在 **Artifacts**
    可下载预检产物（名字带运行号与包版本，如
-   `oneplus16-gki-6.18.21-preflight-r12-pack2027.01.02-6`，保留 14 天）。
+   `oneplus16-gki-6.18.21-preflight-r12-pack2027.01.02-7`，保留 14 天）。
 4. 预检通过后，再次 **Run workflow**，把 `preflight_only` 改为 `0`
    做完整编译（通常几十分钟，工作流超时上限 355 分钟）。
    成功后在运行页面下方 **Artifacts** 下载 dist 产物（名字带运行号与
-   包版本，如 `oneplus16-gki-6.18.21-dist-r13-pack2027.01.02-6`），
+   包版本，如 `oneplus16-gki-6.18.21-dist-r13-pack2027.01.02-7`），
    内含 `Image`、`.config`、`build-info.txt`、`build-manifest.txt`、`SHA256SUMS`
    （只列本次产物，旧产物在本地会被移走为 `dist-prev/`）。
 5. 失败时点开红色步骤看日志，日志里有 `[阶段 x/6]` 标记定位失败环节；
