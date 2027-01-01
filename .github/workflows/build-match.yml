@@ -34,7 +34,7 @@ jobs:
       PREFLIGHT_ONLY: ${{ inputs.preflight_only }}
       ENABLE_SUSFS: ${{ inputs.enable_susfs }}
       ENABLE_ZEROMOUNT: ${{ inputs.enable_zeromount }}
-      EXPECTED_PACK_VERSION: "2027.01.02-5"
+      EXPECTED_PACK_VERSION: "2027.01.02-6"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -123,7 +123,7 @@ jobs:
             work/KernelSU
             work/susfs4ksu
             work/Super-Builders
-          key: oneplus16-gki-commit5489049a8442-pack2027.01.02-5-${{ hashFiles('version.env', 'selected.config') }}
+          key: oneplus16-gki-commit5489049a8442-pack2027.01.02-6-${{ hashFiles('version.env', 'selected.config') }}
 
       - name: Show environment
         run: |
@@ -140,7 +140,7 @@ jobs:
         if: always() && env.PREFLIGHT_ONLY == '1'
         uses: actions/upload-artifact@v4
         with:
-          name: oneplus16-gki-6.18.21-preflight-r${{ github.run_number }}-pack2027.01.02-5
+          name: oneplus16-gki-6.18.21-preflight-r${{ github.run_number }}-pack2027.01.02-6
           path: |
             dist-preflight/
             build.log
@@ -159,7 +159,7 @@ jobs:
         if: env.PREFLIGHT_ONLY != '1'
         uses: actions/upload-artifact@v4
         with:
-          name: oneplus16-gki-6.18.21-dist-r${{ github.run_number }}-pack2027.01.02-5
+          name: oneplus16-gki-6.18.21-dist-r${{ github.run_number }}-pack2027.01.02-6
           path: dist/
           if-no-files-found: error
           retention-days: 14
@@ -168,7 +168,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: oneplus16-gki-6.18.21-build-log-r${{ github.run_number }}-pack2027.01.02-5
+          name: oneplus16-gki-6.18.21-build-log-r${{ github.run_number }}-pack2027.01.02-6
           path: build.log
           if-no-files-found: warn
           retention-days: 14
