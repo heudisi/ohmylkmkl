@@ -1,0 +1,308 @@
+#!/usr/bin/env bash
+# 一加 16（PYB110）GKI 内核编译脚本
+# 目标：ACK android17-6.18 / 6.18.21 + KernelSU v3.3.2 内置 + SUSFS v2.4.0 社区移植
+#       + ZeroMount VFS（上游 60 号补丁最高到 android16-6.12，6.18 为移植尝试）。
+# 任一补丁应用不干净、任一选中配置未生效，立即中止，不产出半成品内核。
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/version.env"
+
+ENABLE_SUSFS="${ENABLE_SUSFS:-1}"
+ENABLE_ZEROMOUNT="${ENABLE_ZEROMOUNT:-1}"
+WORK_DIR="${WORK_DIR:-$SCRIPT_DIR/work}"
+DIST_DIR="${DIST_DIR:-$SCRIPT_DIR/dist}"
+COMMON_DIR="$WORK_DIR/common"
+KSU_DIR="$WORK_DIR/KernelSU"
+SUSFS_DIR="$WORK_DIR/susfs4ksu"
+ZM_DIR="$WORK_DIR/Super-Builders"
+OUT_DIR="$WORK_DIR/out"
+
+log() { printf '[build-match] %s\n' "$*"; }
+die() { printf '[build-match] 错误：%s\n' "$*" >&2; exit 1; }
+
+case "$ENABLE_SUSFS" in 0|1) ;; *) die "ENABLE_SUSFS 只能是 0 或 1，当前为 $ENABLE_SUSFS" ;; esac
+case "$ENABLE_ZEROMOUNT" in 0|1) ;; *) die "ENABLE_ZEROMOUNT 只能是 0 或 1，当前为 $ENABLE_ZEROMOUNT" ;; esac
+if [ "$ENABLE_ZEROMOUNT" = "1" ] && [ "$ENABLE_SUSFS" != "1" ]; then
+  die "ZeroMount 依赖 SUSFS：ENABLE_ZEROMOUNT=1 时必须同时 ENABLE_SUSFS=1"
+fi
+
+# ---------- 预检：工具链与磁盘 ----------
+log "预检工具链与磁盘空间"
+missing=()
+for tool in git make clang ld.lld llvm-ar llvm-nm llvm-objcopy llvm-strip \
+            python3 patch flex bison bc openssl sha256sum strings; do
+  command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
+done
+if [ "${#missing[@]}" -gt 0 ]; then
+  die "缺少工具：${missing[*]}。Ubuntu/Debian 可安装：clang lld llvm flex bison bc libssl-dev libelf-dev dwarves python3 patch git make"
+fi
+clang --version | head -n 1 | sed 's/^/[build-match] clang: /'
+
+mkdir -p "$WORK_DIR" "$DIST_DIR"
+avail_kb="$(df -Pk "$WORK_DIR" | awk 'NR==2 {print $4}')"
+avail_gb=$((avail_kb / 1024 / 1024))
+log "工作目录可用磁盘约 ${avail_gb} GB"
+if [ "$avail_gb" -lt 25 ]; then
+  die "磁盘空间不足：至少需要约 25 GB（源码 + 编译产物），当前约 ${avail_gb} GB"
+fi
+if [ "$avail_gb" -lt 50 ]; then
+  log "警告：磁盘不足 50 GB，完整克隆与编译可能中途失败，建议预留 60 GB 以上"
+fi
+
+# 并行数按内存封顶：每并行任务约预留 2 GB，避免小内存机器 OOM。
+mem_gb="$(awk '/^MemTotal:/ {printf "%d", $2/1024/1024}' /proc/meminfo 2>/dev/null || echo 8)"
+cpu_n="$(nproc 2>/dev/null || echo 4)"
+mem_cap=$((mem_gb / 2)); [ "$mem_cap" -lt 1 ] && mem_cap=1
+JOBS="${JOBS:-$cpu_n}"
+case "$JOBS" in ''|*[!0-9]*) die "JOBS 必须是正整数，当前为 $JOBS" ;; esac
+if [ "$JOBS" -gt "$mem_cap" ]; then JOBS="$mem_cap"; fi
+if [ "$JOBS" -gt 16 ]; then JOBS=16; fi
+if [ "$JOBS" -lt 1 ]; then JOBS=1; fi
+log "内存约 ${mem_gb} GB，CPU ${cpu_n} 核，编译并行数 JOBS=${JOBS}"
+
+# ---------- 源码获取：先清脏树，再切换版本 ----------
+# 已有仓库先 reset/clean 再 checkout，避免上一轮补丁残留导致切换失败或串版。
+clean_tree() {
+  local dir="$1"
+  if [ -d "$dir/.git" ]; then
+    log "清理已有源码树：$dir"
+    git -C "$dir" reset --hard >/dev/null
+    git -C "$dir" clean -fdx >/dev/null
+  fi
+}
+
+clone_or_update() {
+  local repo="$1" dir="$2" branch="$3"
+  if [ -d "$dir/.git" ]; then
+    clean_tree "$dir"
+    git -C "$dir" fetch --tags origin "$branch"
+    git -C "$dir" checkout -f "origin/$branch" >/dev/null 2>&1 || git -C "$dir" checkout -f "$branch"
+  else
+    git clone --branch "$branch" --single-branch --filter=blob:none "$repo" "$dir"
+  fi
+}
+
+log "获取 ACK 内核源码（分支 $KERNEL_BRANCH，锁定提交 $KERNEL_COMMIT）"
+clone_or_update "$KERNEL_REPO" "$COMMON_DIR" "$KERNEL_BRANCH"
+if git -C "$COMMON_DIR" rev-parse --verify --quiet "${KERNEL_COMMIT}^{commit}" >/dev/null; then
+  git -C "$COMMON_DIR" checkout -f "$KERNEL_COMMIT"
+else
+  log "本地未找到锁定提交，尝试按短哈希在分支历史中查找"
+  found="$(git -C "$COMMON_DIR" rev-list "origin/$KERNEL_BRANCH" 2>/dev/null | grep -m1 "^$KERNEL_COMMIT" || true)"
+  [ -n "$found" ] || die "在 $KERNEL_BRANCH 分支中找不到锁定提交 $KERNEL_COMMIT，无法保证与原厂 6.18.21 完全匹配，中止"
+  git -C "$COMMON_DIR" checkout -f "$found"
+fi
+clean_tree "$COMMON_DIR"
+
+# 校验源码版本确为 6.18.21
+kver="$(awk -F' *= *' '/^VERSION =/{v=$2} /^PATCHLEVEL =/{p=$2} /^SUBLEVEL =/{s=$2} END{printf "%s.%s.%s", v, p, s}' "$COMMON_DIR/Makefile")"
+log "内核源码版本：$kver（目标 $KERNEL_VERSION）"
+[ "$kver" = "$KERNEL_VERSION" ] || die "源码版本 $kver 与目标 $KERNEL_VERSION 不一致，中止"
+
+log "获取 KernelSU $KERNELSU_VERSION"
+if [ -d "$KSU_DIR/.git" ]; then
+  clean_tree "$KSU_DIR"
+  git -C "$KSU_DIR" fetch --tags origin
+  git -C "$KSU_DIR" checkout -f "$KERNELSU_VERSION"
+else
+  git clone --branch "$KERNELSU_VERSION" --depth 1 "$KERNELSU_REPO" "$KSU_DIR"
+fi
+clean_tree "$KSU_DIR"
+
+# ---------- SUSFS 补丁（先于 ZeroMount，遵循上游 50 → 60 顺序） ----------
+apply_patch_strict() {
+  local dir="$1" patch_file="$2" label="$3"
+  log "应用补丁：$label（$(basename "$patch_file")）"
+  if ! (cd "$dir" && patch -p1 --dry-run --fuzz=0 --batch < "$patch_file" >/dev/null); then
+    die "$label 补丁无法干净应用（dry-run 失败），中止，不产出半成品内核：$patch_file"
+  fi
+  (cd "$dir" && patch -p1 --fuzz=0 --batch < "$patch_file" >/dev/null)
+  if find "$dir" -name '*.rej' -print -quit | grep -q .; then
+    die "$label 补丁产生 .rej 拒绝文件，中止"
+  fi
+}
+
+if [ "$ENABLE_SUSFS" = "1" ]; then
+  log "获取 SUSFS $SUSFS_VERSION 社区移植（$SUSFS_BRANCH）"
+  clone_or_update "$SUSFS_REPO" "$SUSFS_DIR" "$SUSFS_BRANCH"
+  clean_tree "$SUSFS_DIR"
+
+  susfs_50="$(find "$SUSFS_DIR/kernel_patches" -maxdepth 1 -name '50_add_susfs_in_gki-android17-6.18.patch' -print -quit)"
+  if [ -z "$susfs_50" ]; then
+    susfs_50="$(find "$SUSFS_DIR/kernel_patches" -maxdepth 1 -name '50_add_susfs*.patch' -print -quit)"
+  fi
+  [ -n "$susfs_50" ] || die "SUSFS 仓库中找不到 50 号内核补丁，中止"
+  susfs_10="$(find "$SUSFS_DIR/kernel_patches" -name '10_enable_susfs_for_ksu.patch' -print -quit)"
+  [ -n "$susfs_10" ] || die "SUSFS 仓库中找不到 10 号 KernelSU 补丁，中止"
+
+  # SUSFS 新增源文件与头文件
+  if [ -d "$SUSFS_DIR/kernel_patches/fs" ]; then
+    cp -a "$SUSFS_DIR/kernel_patches/fs/." "$COMMON_DIR/fs/"
+  fi
+  if [ -d "$SUSFS_DIR/kernel_patches/include/linux" ]; then
+    cp -a "$SUSFS_DIR/kernel_patches/include/linux/." "$COMMON_DIR/include/linux/"
+  fi
+  apply_patch_strict "$KSU_DIR" "$susfs_10" "SUSFS 10 号（KernelSU 侧）"
+  apply_patch_strict "$COMMON_DIR" "$susfs_50" "SUSFS 50 号（内核侧）"
+fi
+
+# ---------- ZeroMount VFS 补丁 ----------
+if [ "$ENABLE_ZEROMOUNT" = "1" ]; then
+  log "获取 ZeroMount 上游补丁仓库（Enginex0/Super-Builders）"
+  if [ -d "$ZM_DIR/.git" ]; then
+    clean_tree "$ZM_DIR"
+    git -C "$ZM_DIR" fetch origin
+    git -C "$ZM_DIR" checkout -f origin/HEAD >/dev/null 2>&1 || true
+  else
+    git clone --depth 1 "$ZEROMOUNT_REPO" "$ZM_DIR"
+  fi
+  clean_tree "$ZM_DIR"
+
+  zm_patch=""
+  if [ -d "$ZM_DIR/android17-6.18" ]; then
+    zm_patch="$(find "$ZM_DIR/android17-6.18" -name '60_zeromount*.patch' | sort | head -n 1)"
+    [ -n "$zm_patch" ] && log "找到上游 android17-6.18 的 ZeroMount 60 号补丁"
+  fi
+  if [ -z "$zm_patch" ]; then
+    log "上游无 android17-6.18 的 60 号补丁，尝试移植 $ZEROMOUNT_FALLBACK_DIR 的 60 号补丁（实验性）"
+    zm_patch="$(find "$ZM_DIR/$ZEROMOUNT_FALLBACK_DIR" -name '60_zeromount*.patch' 2>/dev/null | sort | head -n 1 || true)"
+    [ -n "$zm_patch" ] || die "ZeroMount 上游找不到可用的 60 号补丁，中止"
+  fi
+  # 移植必须干净应用：dry-run 失败直接中止，绝不带半截补丁编译。
+  apply_patch_strict "$COMMON_DIR" "$zm_patch" "ZeroMount 60 号 VFS（移植）"
+fi
+
+# ---------- KernelSU 内置注入 ----------
+log "注入 KernelSU 驱动（内置模式）"
+ln -sfn "$KSU_DIR/kernel" "$COMMON_DIR/drivers/kernelsu"
+if ! grep -q 'kernelsu' "$COMMON_DIR/drivers/Makefile"; then
+  printf 'obj-$(CONFIG_KSU) += kernelsu/\n' >> "$COMMON_DIR/drivers/Makefile"
+fi
+if ! grep -q 'drivers/kernelsu/Kconfig' "$COMMON_DIR/drivers/Kconfig"; then
+  # 在 drivers/Kconfig 最后一个 endmenu 之前插入 source 行
+  python3 - "$COMMON_DIR/drivers/Kconfig" <<'PYEOF'
+import sys
+path = sys.argv[1]
+text = open(path).read()
+line = 'source "drivers/kernelsu/Kconfig"\n'
+idx = text.rfind("endmenu")
+if idx == -1:
+    text += line
+else:
+    text = text[:idx] + line + text[idx:]
+open(path, "w").write(text)
+PYEOF
+fi
+
+# kmi-trim：移除受保护导出清单，避免新增符号被 ABI 检查拦截（与 SUSFS 上游说明一致）
+rm -f "$COMMON_DIR/android/abi_gki_protected_exports_aarch64" \
+      "$COMMON_DIR/android/abi_gki_protected_exports_x86_64"
+
+# ---------- 配置：gki_defconfig + selected.config 逐项校验 ----------
+log "生成配置（gki_defconfig + selected.config）"
+rm -rf "$OUT_DIR"
+make -C "$COMMON_DIR" O="$OUT_DIR" ARCH="$ARCH" LLVM=1 gki_defconfig >/dev/null
+
+# ZeroMount 配置名以补丁实际 Kconfig 为准
+zm_symbol="CONFIG_ZEROMOUNT"
+if [ "$ENABLE_ZEROMOUNT" = "1" ]; then
+  if grep -rqs '^config ZEROMOUNT' "$COMMON_DIR/fs/Kconfig" "$COMMON_DIR/drivers/Kconfig" 2>/dev/null; then
+    zm_symbol="CONFIG_ZEROMOUNT"
+  elif grep -rqs '^config NOMOUNT' "$COMMON_DIR/fs/Kconfig" "$COMMON_DIR/drivers/Kconfig" 2>/dev/null; then
+    zm_symbol="CONFIG_NOMOUNT"
+    log "ZeroMount 补丁实际配置名为 CONFIG_NOMOUNT，改用该符号"
+  else
+    die "ZeroMount 补丁未引入 CONFIG_ZEROMOUNT/CONFIG_NOMOUNT 配置，中止"
+  fi
+fi
+
+apply_config_line() {
+  local line="$1"
+  case "$line" in
+    ''|'#'*)
+      if printf '%s' "$line" | grep -Eq '^# CONFIG_[A-Z0-9_]+ is not set$'; then
+        local sym
+        sym="$(printf '%s' "$line" | sed -E 's/^# (CONFIG_[A-Z0-9_]+) is not set$/\1/')"
+        "$COMMON_DIR/scripts/config" --file "$OUT_DIR/.config" --disable "${sym#CONFIG_}"
+      fi
+      ;;
+    CONFIG_*=y) local s="${line%%=*}"; "$COMMON_DIR/scripts/config" --file "$OUT_DIR/.config" --enable "${s#CONFIG_}";;
+    CONFIG_*=m) local s="${line%%=*}"; "$COMMON_DIR/scripts/config" --file "$OUT_DIR/.config" --module "${s#CONFIG_}";;
+    CONFIG_*=*) local s="${line%%=*}"; "$COMMON_DIR/scripts/config" --file "$OUT_DIR/.config" --set-val "${s#CONFIG_}" "${line#*=}";;
+    *) die "selected.config 存在无法识别的行：$line" ;;
+  esac
+}
+
+while IFS= read -r line || [ -n "$line" ]; do
+  # 功能开关关闭时跳过对应配置
+  if [ "$ENABLE_SUSFS" != "1" ] && [ "$line" = "CONFIG_KSU_SUSFS=y" ]; then continue; fi
+  if [ "$ENABLE_ZEROMOUNT" != "1" ] && [ "$line" = "CONFIG_ZEROMOUNT=y" ]; then continue; fi
+  if [ "$line" = "CONFIG_ZEROMOUNT=y" ]; then line="${zm_symbol}=y"; fi
+  apply_config_line "$line"
+done < "$SCRIPT_DIR/selected.config"
+
+"$COMMON_DIR/scripts/config" --file "$OUT_DIR/.config" \
+  --set-str LOCALVERSION "$LOCALVERSION" --disable LOCALVERSION_AUTO
+make -C "$COMMON_DIR" O="$OUT_DIR" ARCH="$ARCH" LLVM=1 olddefconfig >/dev/null
+
+log "逐项校验 selected.config 是否生效"
+verify_config_line() {
+  local line="$1"
+  case "$line" in
+    ''|'#'*)
+      if printf '%s' "$line" | grep -Eq '^# CONFIG_[A-Z0-9_]+ is not set$'; then
+        grep -qxF "$line" "$OUT_DIR/.config" || die "配置未生效：$line（.config 中实际为 $(grep -E "^${line:2:40}" "$OUT_DIR/.config" || echo 缺失)）"
+      fi
+      ;;
+    CONFIG_*=*)
+      grep -qxF "$line" "$OUT_DIR/.config" || die "配置未生效：$line（olddefconfig 后被丢弃或改值，检查 Kconfig 名称与依赖）"
+      ;;
+  esac
+}
+while IFS= read -r line || [ -n "$line" ]; do
+  if [ "$ENABLE_SUSFS" != "1" ] && [ "$line" = "CONFIG_KSU_SUSFS=y" ]; then continue; fi
+  if [ "$ENABLE_ZEROMOUNT" != "1" ] && [ "$line" = "CONFIG_ZEROMOUNT=y" ]; then continue; fi
+  if [ "$line" = "CONFIG_ZEROMOUNT=y" ]; then line="${zm_symbol}=y"; fi
+  verify_config_line "$line"
+done < "$SCRIPT_DIR/selected.config"
+log "选中配置全部生效"
+
+# ---------- 编译 ----------
+log "开始编译 Image（-j${JOBS}），这一步通常需要几十分钟"
+make -C "$COMMON_DIR" O="$OUT_DIR" ARCH="$ARCH" LLVM=1 -j"$JOBS" Image
+
+image_path="$OUT_DIR/arch/arm64/boot/Image"
+[ -f "$image_path" ] || die "编译结束但未找到 Image：$image_path"
+
+log "校验 Image 版本串"
+if strings "$image_path" | grep -qF "$TARGET_UNAME"; then
+  log "版本串匹配：$TARGET_UNAME"
+elif strings "$image_path" | grep -qF "Linux version $KERNEL_VERSION"; then
+  die "Image 版本为 $KERNEL_VERSION 但版本串与目标 $TARGET_UNAME 不完全一致，中止产出"
+else
+  die "Image 中找不到目标版本串 $TARGET_UNAME，中止产出"
+fi
+
+# ---------- 产出 ----------
+mkdir -p "$DIST_DIR"
+cp -f "$image_path" "$DIST_DIR/Image"
+cp -f "$OUT_DIR/.config" "$DIST_DIR/.config"
+cp -f "$SCRIPT_DIR/version.env" "$DIST_DIR/version.env"
+{
+  echo "device=$DEVICE_MODEL android=$ANDROID_VERSION arch=$ARCH page_size=$PAGE_SIZE"
+  echo "target_uname=$TARGET_UNAME"
+  echo "kernel_commit=$(git -C "$COMMON_DIR" rev-parse HEAD)"
+  echo "kernelsu=$KERNELSU_VERSION commit=$(git -C "$KSU_DIR" rev-parse HEAD)"
+  echo "susfs=$SUSFS_VERSION branch=$SUSFS_BRANCH enable=$ENABLE_SUSFS"
+  echo "zeromount_enable=$ENABLE_ZEROMOUNT symbol=$zm_symbol"
+  echo "build_time_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+} > "$DIST_DIR/build-info.txt"
+(cd "$DIST_DIR" && sha256sum Image .config version.env build-info.txt > SHA256SUMS)
+
+log "编译完成，产物在 $DIST_DIR："
+ls -lh "$DIST_DIR"
+log "注意：dist/Image 是裸内核镜像，不能直接 fastboot 刷入；需用原厂 boot 模板重打包为 boot.img 后再刷。"
