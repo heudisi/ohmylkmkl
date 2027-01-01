@@ -1,0 +1,174 @@
+name: Build OnePlus 16 GKI Kernel (6.18.21)
+
+on:
+  workflow_dispatch:
+    inputs:
+      preflight_only:
+        description: "快速预检模式：1=只验源码锁定/补丁应用/配置生效/编译探针含 SUSFS/ZeroMount/KernelSU（几分钟），0=完整编译"
+        type: choice
+        options: ["1", "0"]
+        default: "1"
+      enable_susfs:
+        description: "启用 SUSFS v2.4.0 社区移植补丁"
+        type: choice
+        options: ["1", "0"]
+        default: "1"
+      enable_zeromount:
+        description: "启用 ZeroMount VFS 60 号补丁（6.18 为移植，应用不干净将中止）"
+        type: choice
+        options: ["1", "0"]
+        default: "1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-match-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      PREFLIGHT_ONLY: ${{ inputs.preflight_only }}
+      ENABLE_SUSFS: ${{ inputs.enable_susfs }}
+      ENABLE_ZEROMOUNT: ${{ inputs.enable_zeromount }}
+      EXPECTED_PACK_VERSION: "2027.01.02-4"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate pack version handshake
+        run: |
+          set -euo pipefail
+          env_version="$(sed -nE 's/^PACK_VERSION=//p' version.env | head -n 1 | tr -d '[:space:]')"
+          script_version="$(sed -nE 's/^# pack_version=//p' build-match.sh | head -n 1 | tr -d '[:space:]')"
+          script_var="$(sed -nE 's/^PACK_VERSION_SELF="([^"]+)".*/\1/p' build-match.sh | head -n 1 | tr -d '[:space:]')"
+          env_marker="$(sed -nE 's/^# pack_version=//p' version.env | head -n 1 | tr -d '[:space:]')"
+          flash_version="$(sed -nE 's/^# pack_version=//p' flash.sh | head -n 1 | tr -d '[:space:]')"
+          verify_version="$(sed -nE 's/^# pack_version=//p' verify.sh | head -n 1 | tr -d '[:space:]')"
+          for identity_file in version.env selected.config; do
+            if [ ! -f "$identity_file" ]; then
+              echo "缺失身份文件 $identity_file，无法确认构建身份，中止。请整包覆盖上传后重试。"
+              exit 1
+            fi
+          done
+          echo "EXPECTED_PACK_VERSION=$EXPECTED_PACK_VERSION"
+          echo "version.env PACK_VERSION=$env_version"
+          echo "build-match.sh pack_version=$script_version PACK_VERSION_SELF=$script_var"
+          echo "version.env marker=$env_marker flash.sh=$flash_version verify.sh=$verify_version"
+          if [ "$env_version" != "$EXPECTED_PACK_VERSION" ] || \
+             [ "$env_marker" != "$EXPECTED_PACK_VERSION" ] || \
+             [ "$script_version" != "$EXPECTED_PACK_VERSION" ] || \
+             [ "$script_var" != "$EXPECTED_PACK_VERSION" ] || \
+             [ "$flash_version" != "$EXPECTED_PACK_VERSION" ] || \
+             [ "$verify_version" != "$EXPECTED_PACK_VERSION" ]; then
+            echo "版本握手失败：仓库文件疑似分批上传的混版。"
+            echo "请把编译包整包覆盖上传后重试。"
+            exit 1
+          fi
+          echo "版本握手通过：pack_version=$EXPECTED_PACK_VERSION"
+
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          case "$PREFLIGHT_ONLY" in 0|1) ;; *) echo "PREFLIGHT_ONLY 非法: $PREFLIGHT_ONLY"; exit 1;; esac
+          case "$ENABLE_SUSFS" in 0|1) ;; *) echo "ENABLE_SUSFS 非法: $ENABLE_SUSFS"; exit 1;; esac
+          case "$ENABLE_ZEROMOUNT" in 0|1) ;; *) echo "ENABLE_ZEROMOUNT 非法: $ENABLE_ZEROMOUNT"; exit 1;; esac
+          if [ "$ENABLE_ZEROMOUNT" = "1" ] && [ "$ENABLE_SUSFS" != "1" ]; then
+            echo "ZeroMount 依赖 SUSFS，不能单独启用"
+            exit 1
+          fi
+          echo "preflight_only=$PREFLIGHT_ONLY enable_susfs=$ENABLE_SUSFS enable_zeromount=$ENABLE_ZEROMOUNT"
+
+      - name: Free disk space
+        run: |
+          set -euo pipefail
+          echo "释放前磁盘："; df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          echo "释放后磁盘："; df -h /
+
+      - name: Install toolchain (clang-20)
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-20 lld-20 llvm-20 flex bison bc libssl-dev libelf-dev dwarves \
+            python3 patch git make ca-certificates
+          for tool in clang clang++ ld.lld llvm-ar llvm-nm llvm-objcopy llvm-strip llvm-readelf; do
+            if command -v "${tool}-20" >/dev/null 2>&1; then
+              sudo update-alternatives --install "/usr/bin/$tool" "$tool" "/usr/bin/${tool}-20" 100
+              sudo update-alternatives --set "$tool" "/usr/bin/${tool}-20"
+            fi
+          done
+          clang --version | head -n 1
+          clang_major="$(clang --version | head -n 1 | sed -nE 's/.*clang version ([0-9]+).*/\1/p')"
+          for tool in ld.lld llvm-ar llvm-objcopy; do
+            tool_major="$("$tool" --version 2>&1 | grep -Eo '[0-9]+\.[0-9]+' | head -n 1 | cut -d. -f1)"
+            echo "$tool 主版本=$tool_major clang 主版本=$clang_major"
+            if [ "$tool_major" != "$clang_major" ]; then
+              echo "LLVM 工具链混版本：clang=$clang_major $tool=$tool_major，中止"
+              exit 1
+            fi
+          done
+
+      - name: Cache kernel sources (exact key)
+        uses: actions/cache@v4
+        with:
+          path: |
+            work/common
+            work/KernelSU
+            work/susfs4ksu
+            work/Super-Builders
+          key: oneplus16-gki-commit5489049a8442-pack2027.01.02-4-${{ hashFiles('version.env', 'selected.config') }}
+
+      - name: Show environment
+        run: |
+          clang --version | head -n 1
+          df -h .
+          free -h
+          nproc
+
+      - name: Preflight (source lock, patches, config)
+        if: env.PREFLIGHT_ONLY == '1'
+        run: bash build-match.sh
+
+      - name: Upload preflight report
+        if: always() && env.PREFLIGHT_ONLY == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: oneplus16-gki-6.18.21-preflight-r${{ github.run_number }}-pack2027.01.02-4
+          path: |
+            dist-preflight/
+            build.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Build kernel
+        if: env.PREFLIGHT_ONLY != '1'
+        run: bash build-match.sh
+
+      - name: Verify artifacts
+        if: env.PREFLIGHT_ONLY != '1'
+        run: bash verify.sh
+
+      - name: Upload dist artifacts
+        if: env.PREFLIGHT_ONLY != '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: oneplus16-gki-6.18.21-dist-r${{ github.run_number }}-pack2027.01.02-4
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oneplus16-gki-6.18.21-build-log-r${{ github.run_number }}-pack2027.01.02-4
+          path: build.log
+          if-no-files-found: warn
+          retention-days: 14
