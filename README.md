@@ -6,10 +6,12 @@
 
 > 本包只支持一加 16 / PYB110。其他机型不要使用。
 >
-> 编译包版本 `pack_version=2027.01.02-2`。更新时必须**整包覆盖上传**
+> 编译包版本 `pack_version=2027.01.02-3`。更新时必须**整包覆盖上传**
 > （`version.env`、`build-match.sh`、`.github/workflows/build-match.yml`
 > 同一批），不要分批只传单个文件：三处版本握手不一致时工作流和脚本都会
-> 直接中止，并提示整包覆盖。
+> 直接中止，并提示整包覆盖。`flash.sh` / `verify.sh` 同样带版本握手，
+> 并核对 `dist/build-manifest.txt` 的包版本、目标版本串与项目指纹，
+> 旧产物或不匹配产物直接拒绝。
 >
 > ⚠️ 仓库是**公开**的：不要把原厂 `boot.img` / `init_boot.img` 模板
 > （如 `boot-template.img`）提交到仓库，`.gitignore` 已忽略 `*.img`，
@@ -41,12 +43,12 @@ kmi-trim / susfs / zeromount-vfs`，手动钩子不使用（官方不支持，�
    作编译探针，证明 clang 能编 6.18 源码；不做完整编译，报告写到
    `dist-preflight/`（不触碰 `dist/` 旧产物）。成功后在 **Artifacts**
    可下载预检产物（名字带运行号与包版本，如
-   `oneplus16-gki-6.18.21-preflight-r12-pack2027.01.02-2`，保留 14 天）。
+   `oneplus16-gki-6.18.21-preflight-r12-pack2027.01.02-3`，保留 14 天）。
 4. 预检通过后，再次 **Run workflow**，把 `preflight_only` 改为 `0`
    做完整编译（通常几十分钟，工作流超时上限 355 分钟）。
    成功后在运行页面下方 **Artifacts** 下载 dist 产物（名字带运行号与
-   包版本，如 `oneplus16-gki-6.18.21-dist-r13-pack2027.01.02-2`），
-   内含 `Image`、`.config`、`build-info.txt`、`SHA256SUMS`
+   包版本，如 `oneplus16-gki-6.18.21-dist-r13-pack2027.01.02-3`），
+   内含 `Image`、`.config`、`build-info.txt`、`build-manifest.txt`、`SHA256SUMS`
    （只列本次产物，旧产物在本地会被移走为 `dist-prev/`）。
 5. 失败时点开红色步骤看日志，日志里有 `[阶段 x/6]` 标记定位失败环节；
    无论成功、失败、取消还是超时，Actions 都会上传 `build.log` 产物
@@ -59,7 +61,9 @@ kmi-trim / susfs / zeromount-vfs`，手动钩子不使用（官方不支持，�
 安装 clang-20 全套（clang/lld/llvm 同主版本，脚本对混版本硬中止）并设为
 默认，同时释放 runner 磁盘空间；同分支重复触发时排队等待，不自动取消
 正在跑的长编译（concurrency `cancel-in-progress: false`）；
-工作流权限为最小只读（`permissions: contents: read`）。
+工作流权限为最小只读（`permissions: contents: read`）；
+源码缓存用精确 key（含锁定提交 `5489049a8442` 与 pack 版本），
+不设 `restore-keys`，不跨目标恢复旧脏源码树。
 
 ## 本地编译
 
@@ -84,7 +88,13 @@ bash verify.sh
 
 可选环境变量：`PREFLIGHT_ONLY=1`、`ENABLE_SUSFS=0`、`ENABLE_ZEROMOUNT=0`
 （ZeroMount 依赖 SUSFS，不能单独开）、`JOBS=<并行数>`（仍受内存封顶）、
-`WORK_DIR`、`DIST_DIR`。
+`WORK_DIR`、`DIST_DIR`。也支持覆盖 `TARGET_UNAME`、`KERNEL_COMMIT`、
+`KSU_VERSION`、`SUSFS_VERSION`/`SUSFS_BRANCH`/`SUSFS_COMMIT`、
+`ZEROMOUNT_COMMIT` 等实际输入：覆盖构建会重算**有效构建指纹**并把全部
+实际输入写入 `build-manifest.txt`，有效指纹与项目指纹不一致时明确标注
+覆盖项，不冒充项目默认配置。手改补丁清单 `selected.config` 或缺失身份
+文件（`version.env`/`selected.config`）会直接中止，改清单请在空间重新
+生成整包。
 
 脚本行为要点：
 
@@ -93,7 +103,10 @@ bash verify.sh
 - ZeroMount 先找上游 `android17-6.18` 的 60 号补丁；没有则尝试移植
   `android16-6.12` 的 60 号补丁，**应用不干净立即中止**，不产出半成品。
 - `selected.config` 每一项应用后逐项校验生效，任一未生效中止。
-- 编译后校验 Image 版本串与目标完全一致才产出 `dist/`。
+- 编译后校验 Image 版本串与目标完全一致才产出 `dist/`，
+  并写入 `build-manifest.txt`（项目/有效指纹、覆盖项、全部实际输入、
+  解析后的各仓库提交）；预检同样在 `dist-preflight/` 写 manifest。
+- 锁定提交不在分支历史时，脚本会按 SHA 直接拉取厂商提交再 checkout。
 
 ## 刷机前必须知道
 

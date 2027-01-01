@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# pack_version=2027.01.02-2
+# pack_version=2027.01.02-3
 # 一加 16（PYB110）GKI 内核编译脚本
 # 目标：ACK android17-6.18 / 6.18.21 + KernelSU v3.3.2 内置 + SUSFS v2.4.0 社区移植
 #       + ZeroMount VFS（上游 60 号补丁最高到 android16-6.12，6.18 为移植尝试）。
@@ -11,7 +11,34 @@ cd "$SCRIPT_DIR"
 
 # 全文件版本握手：脚本自身版本必须与 version.env 的 PACK_VERSION 一致，
 # 否则说明仓库文件是分批上传的混版，整包覆盖上传后再运行。
-PACK_VERSION_SELF="2027.01.02-2"
+PACK_VERSION_SELF="2027.01.02-3"
+# 本包补丁清单（selected.config）锁定哈希：改补丁清单必须从空间重新整包生成，
+# 不允许手改 selected.config 后仍冒充本项目指纹。
+EXPECTED_SELECTED_CONFIG_SHA256="78bdfba18b18cd09012c97515b4fb3f564ff32831eb2b5e63d5f6bbc6a13228f"
+
+# 身份文件缺失直接中止（缺 version.env/selected.config 无法确认构建身份）。
+for identity_file in version.env selected.config; do
+  if [ ! -f "$SCRIPT_DIR/$identity_file" ]; then
+    printf '[build-match] 错误：缺失身份文件 %s，无法确认构建身份，中止。请整包覆盖上传后重试。\n' "$identity_file" >&2
+    exit 1
+  fi
+done
+
+# 先捕获工作流/环境覆盖输入，再 source 锁定默认值；覆盖不冒充项目指纹，
+# 有效构建指纹会按实际输入重算并写入 manifest（见下方指纹计算）。
+OVERRIDE_TARGET_UNAME="${TARGET_UNAME:-}"
+OVERRIDE_KERNEL_VERSION="${KERNEL_VERSION:-}"
+OVERRIDE_KERNEL_COMMIT="${KERNEL_COMMIT:-}"
+OVERRIDE_LOCALVERSION="${LOCALVERSION:-}"
+OVERRIDE_KSU_VERSION="${KSU_VERSION:-${KERNELSU_VERSION:-}}"
+OVERRIDE_SUSFS_VERSION="${SUSFS_VERSION:-}"
+OVERRIDE_SUSFS_BRANCH="${SUSFS_BRANCH:-}"
+OVERRIDE_SUSFS_COMMIT="${SUSFS_COMMIT:-}"
+OVERRIDE_ZEROMOUNT_COMMIT="${ZEROMOUNT_COMMIT:-}"
+OVERRIDE_ENABLE_SUSFS="${ENABLE_SUSFS:-}"
+OVERRIDE_ENABLE_ZEROMOUNT="${ENABLE_ZEROMOUNT:-}"
+SUSFS_COMMIT="$OVERRIDE_SUSFS_COMMIT"
+ZEROMOUNT_COMMIT="$OVERRIDE_ZEROMOUNT_COMMIT"
 
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/version.env"
@@ -22,9 +49,56 @@ if [ "${PACK_VERSION:-}" != "$PACK_VERSION_SELF" ]; then
   printf '[build-match] 仓库文件疑似分批上传的混版，请把编译包整包覆盖上传（version.env、build-match.sh、.github/workflows/build-match.yml 同批）后重试。\n' >&2
   exit 1
 fi
+if ! grep -qxF "# pack_version=$PACK_VERSION_SELF" "$SCRIPT_DIR/version.env"; then
+  printf '[build-match] 错误：version.env 缺少小写标记 # pack_version=%s，疑似混版/旧版文件，中止。请整包覆盖上传后重试。\n' "$PACK_VERSION_SELF" >&2
+  exit 1
+fi
+SELECTED_CONFIG_SHA256="$(sha256sum "$SCRIPT_DIR/selected.config" | awk '{print $1}')"
+if [ "$SELECTED_CONFIG_SHA256" != "$EXPECTED_SELECTED_CONFIG_SHA256" ]; then
+  printf '[build-match] 错误：补丁清单 selected.config 已被修改（sha256=%s，锁定值=%s），中止。改补丁清单请在一加 16 空间重新生成并整包覆盖上传，不要手改后冒充本项目。\n' \
+    "$SELECTED_CONFIG_SHA256" "$EXPECTED_SELECTED_CONFIG_SHA256" >&2
+  exit 1
+fi
 
-ENABLE_SUSFS="${ENABLE_SUSFS:-1}"
-ENABLE_ZEROMOUNT="${ENABLE_ZEROMOUNT:-1}"
+# 项目锁定默认值（指纹基准）与实际输入（覆盖后）分开记录。
+PROJECT_TARGET_UNAME="$TARGET_UNAME"
+PROJECT_KERNEL_COMMIT="$KERNEL_COMMIT"
+PROJECT_KERNELSU_VERSION="$KERNELSU_VERSION"
+PROJECT_SUSFS_VERSION="$SUSFS_VERSION"
+PROJECT_SUSFS_BRANCH="$SUSFS_BRANCH"
+BUILD_OVERRIDES=""
+note_override() { BUILD_OVERRIDES="${BUILD_OVERRIDES:+$BUILD_OVERRIDES,}$1=$2"; }
+if [ -n "$OVERRIDE_TARGET_UNAME" ] && [ "$OVERRIDE_TARGET_UNAME" != "$TARGET_UNAME" ]; then
+  TARGET_UNAME="$OVERRIDE_TARGET_UNAME"; note_override TARGET_UNAME "$TARGET_UNAME"
+  # 目标版本串变了，LOCALVERSION 跟随派生，避免编出旧版本串冒充新目标。
+  LOCALVERSION="-${TARGET_UNAME#*-}"
+  KERNEL_VERSION="${TARGET_UNAME%%-*}"
+fi
+if [ -n "$OVERRIDE_KERNEL_VERSION" ] && [ "$OVERRIDE_KERNEL_VERSION" != "$KERNEL_VERSION" ]; then
+  KERNEL_VERSION="$OVERRIDE_KERNEL_VERSION"; note_override KERNEL_VERSION "$KERNEL_VERSION"
+fi
+if [ -n "$OVERRIDE_KERNEL_COMMIT" ] && [ "$OVERRIDE_KERNEL_COMMIT" != "$KERNEL_COMMIT" ]; then
+  KERNEL_COMMIT="$OVERRIDE_KERNEL_COMMIT"; note_override KERNEL_COMMIT "$KERNEL_COMMIT"
+fi
+if [ -n "$OVERRIDE_LOCALVERSION" ] && [ "$OVERRIDE_LOCALVERSION" != "$LOCALVERSION" ]; then
+  LOCALVERSION="$OVERRIDE_LOCALVERSION"; note_override LOCALVERSION "$LOCALVERSION"
+fi
+if [ -n "$OVERRIDE_KSU_VERSION" ] && [ "$OVERRIDE_KSU_VERSION" != "$KERNELSU_VERSION" ]; then
+  KERNELSU_VERSION="$OVERRIDE_KSU_VERSION"; note_override KSU_VERSION "$KERNELSU_VERSION"
+fi
+if [ -n "$OVERRIDE_SUSFS_VERSION" ] && [ "$OVERRIDE_SUSFS_VERSION" != "$SUSFS_VERSION" ]; then
+  SUSFS_VERSION="$OVERRIDE_SUSFS_VERSION"; note_override SUSFS_VERSION "$SUSFS_VERSION"
+fi
+if [ -n "$OVERRIDE_SUSFS_BRANCH" ] && [ "$OVERRIDE_SUSFS_BRANCH" != "$SUSFS_BRANCH" ]; then
+  SUSFS_BRANCH="$OVERRIDE_SUSFS_BRANCH"; note_override SUSFS_BRANCH "$SUSFS_BRANCH"
+fi
+[ -n "$SUSFS_COMMIT" ] && note_override SUSFS_COMMIT "$SUSFS_COMMIT"
+[ -n "$ZEROMOUNT_COMMIT" ] && note_override ZEROMOUNT_COMMIT "$ZEROMOUNT_COMMIT"
+
+ENABLE_SUSFS="${OVERRIDE_ENABLE_SUSFS:-1}"
+ENABLE_ZEROMOUNT="${OVERRIDE_ENABLE_ZEROMOUNT:-1}"
+[ "$ENABLE_SUSFS" != "1" ] && note_override ENABLE_SUSFS "$ENABLE_SUSFS"
+[ "$ENABLE_ZEROMOUNT" != "1" ] && note_override ENABLE_ZEROMOUNT "$ENABLE_ZEROMOUNT"
 PREFLIGHT_ONLY="${PREFLIGHT_ONLY:-0}"
 
 # 全程日志 tee 到脚本目录 build.log（与 GitHub Actions 工作流上传路径一致）。
@@ -56,6 +130,78 @@ fi
 if [ "$ENABLE_ZEROMOUNT" = "1" ] && [ "$ENABLE_SUSFS" != "1" ]; then
   die "ZeroMount 依赖 SUSFS：ENABLE_ZEROMOUNT=1 时必须同时 ENABLE_SUSFS=1"
 fi
+
+# ---------- 有效构建指纹 ----------
+# 项目指纹按锁定默认值计算；有效指纹按实际输入（含工作流/环境覆盖）重算。
+# 两者不一致说明本次是覆盖构建，manifest 会如实记录，不冒充项目指纹。
+compute_fingerprint() {
+  # 参数：target_uname kernel_commit kernelsu_version enable_susfs enable_zeromount susfs_version susfs_branch
+  printf '%s\n' \
+    "pack_version=$PACK_VERSION_SELF" \
+    "device_model=$DEVICE_MODEL" \
+    "android_version=$ANDROID_VERSION" \
+    "arch=$ARCH" \
+    "page_size=$PAGE_SIZE" \
+    "target_uname=$1" \
+    "kernel_commit=$2" \
+    "kernelsu_version=$3" \
+    "enable_susfs=$4" \
+    "enable_zeromount=$5" \
+    "susfs_version=$6" \
+    "susfs_branch=$7" \
+    "selected_config_sha256=$SELECTED_CONFIG_SHA256" | sha256sum | cut -c1-16
+}
+PROJECT_FINGERPRINT="$(compute_fingerprint "$PROJECT_TARGET_UNAME" "$PROJECT_KERNEL_COMMIT" \
+  "$PROJECT_KERNELSU_VERSION" 1 1 "$PROJECT_SUSFS_VERSION" "$PROJECT_SUSFS_BRANCH")"
+EFFECTIVE_FINGERPRINT="$(compute_fingerprint "$TARGET_UNAME" "$KERNEL_COMMIT" \
+  "$KERNELSU_VERSION" "$ENABLE_SUSFS" "$ENABLE_ZEROMOUNT" "$SUSFS_VERSION" "$SUSFS_BRANCH")"
+BUILD_FINGERPRINT="$EFFECTIVE_FINGERPRINT"
+if [ "$EFFECTIVE_FINGERPRINT" != "$PROJECT_FINGERPRINT" ]; then
+  FINGERPRINT_OVERRIDDEN=1
+  log "警告：本次为覆盖构建（覆盖项：${BUILD_OVERRIDES:-无}），有效指纹 $EFFECTIVE_FINGERPRINT != 项目指纹 $PROJECT_FINGERPRINT，产物不冒充项目默认配置"
+else
+  FINGERPRINT_OVERRIDDEN=0
+  log "构建指纹：项目指纹=$PROJECT_FINGERPRINT 有效指纹=$EFFECTIVE_FINGERPRINT（无覆盖）"
+fi
+
+# manifest 记录全部实际输入，供空间导入核对与 flash.sh/verify.sh 握手校验。
+write_manifest() {
+  local dest="$1" result="$2"
+  {
+    echo "pack_version=$PACK_VERSION_SELF"
+    echo "project_fingerprint=$PROJECT_FINGERPRINT"
+    echo "effective_fingerprint=$EFFECTIVE_FINGERPRINT"
+    echo "build_fingerprint=$BUILD_FINGERPRINT"
+    echo "fingerprint_overridden=$FINGERPRINT_OVERRIDDEN"
+    echo "overrides=${BUILD_OVERRIDES:-none}"
+    echo "device_model=$DEVICE_MODEL"
+    echo "device_brand=$DEVICE_BRAND"
+    echo "android_version=$ANDROID_VERSION"
+    echo "arch=$ARCH"
+    echo "page_size=$PAGE_SIZE"
+    echo "target_uname=$TARGET_UNAME"
+    echo "kernel_version=$KERNEL_VERSION"
+    echo "kernel_branch=$KERNEL_BRANCH"
+    echo "kernel_commit_requested=$KERNEL_COMMIT"
+    echo "kernel_commit_resolved=$(git -C "$COMMON_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
+    echo "localversion=$LOCALVERSION"
+    echo "kernelsu_version=$KERNELSU_VERSION"
+    echo "kernelsu_commit_resolved=$(git -C "$KSU_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
+    echo "enable_susfs=$ENABLE_SUSFS"
+    echo "susfs_version=$SUSFS_VERSION"
+    echo "susfs_branch=$SUSFS_BRANCH"
+    echo "susfs_commit_requested=${SUSFS_COMMIT:-none}"
+    echo "susfs_commit_resolved=$(git -C "$SUSFS_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
+    echo "enable_zeromount=$ENABLE_ZEROMOUNT"
+    echo "zeromount_commit_requested=${ZEROMOUNT_COMMIT:-none}"
+    echo "zeromount_commit_resolved=$(git -C "$ZM_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
+    echo "zeromount_symbol=${zm_symbol:-unknown}"
+    echo "selected_config_sha256=$SELECTED_CONFIG_SHA256"
+    echo "preflight_only=$PREFLIGHT_ONLY"
+    echo "result=$result"
+    echo "build_time_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  } > "$dest"
+}
 
 # ---------- 阶段 1：预检工具链与磁盘 ----------
 stage 1 "预检工具链与磁盘空间"
@@ -154,7 +300,14 @@ if git -C "$COMMON_DIR" rev-parse --verify --quiet "${KERNEL_COMMIT}^{commit}" >
 else
   log "本地未找到锁定提交，尝试按短哈希在分支历史中查找"
   found="$(git -C "$COMMON_DIR" rev-list "origin/$KERNEL_BRANCH" 2>/dev/null | grep -m1 "^$KERNEL_COMMIT" || true)"
-  [ -n "$found" ] || die "在 $KERNEL_BRANCH 分支中找不到锁定提交 $KERNEL_COMMIT，无法保证与原厂 6.18.21 完全匹配，中止"
+  if [ -z "$found" ]; then
+    # 厂商提交可能不在分支历史里：按 SHA 直接拉取再 checkout。
+    log "分支历史中未找到 $KERNEL_COMMIT，尝试按 SHA 拉取"
+    if git -C "$COMMON_DIR" fetch origin "$KERNEL_COMMIT" 2>/dev/null; then
+      found="$(git -C "$COMMON_DIR" rev-parse FETCH_HEAD)"
+    fi
+  fi
+  [ -n "$found" ] || die "在 $KERNEL_BRANCH 分支中找不到锁定提交 $KERNEL_COMMIT，按 SHA 拉取也失败，无法保证与原厂 6.18.21 完全匹配，中止"
   git -C "$COMMON_DIR" checkout -f "$found"
 fi
 clean_tree "$COMMON_DIR"
@@ -191,6 +344,10 @@ apply_patch_strict() {
 if [ "$ENABLE_SUSFS" = "1" ]; then
   log "获取 SUSFS $SUSFS_VERSION 社区移植（$SUSFS_BRANCH）"
   clone_or_update "$SUSFS_REPO" "$SUSFS_DIR" "$SUSFS_BRANCH"
+  if [ -n "$SUSFS_COMMIT" ]; then
+    git -C "$SUSFS_DIR" fetch origin "$SUSFS_COMMIT" || die "按 SHA 拉取 SUSFS 提交 $SUSFS_COMMIT 失败，中止"
+    git -C "$SUSFS_DIR" checkout -f FETCH_HEAD
+  fi
   clean_tree "$SUSFS_DIR"
 
   susfs_50="$(find "$SUSFS_DIR/kernel_patches" -maxdepth 1 -name '50_add_susfs_in_gki-android17-6.18.patch' -print -quit)"
@@ -221,6 +378,10 @@ if [ "$ENABLE_ZEROMOUNT" = "1" ]; then
     git -C "$ZM_DIR" checkout -f origin/HEAD >/dev/null 2>&1 || true
   else
     git clone --depth 1 "$ZEROMOUNT_REPO" "$ZM_DIR"
+  fi
+  if [ -n "$ZEROMOUNT_COMMIT" ]; then
+    git -C "$ZM_DIR" fetch origin "$ZEROMOUNT_COMMIT" || die "按 SHA 拉取 ZeroMount 提交 $ZEROMOUNT_COMMIT 失败，中止"
+    git -C "$ZM_DIR" checkout -f FETCH_HEAD
   fi
   clean_tree "$ZM_DIR"
 
@@ -355,10 +516,15 @@ if [ "$PREFLIGHT_ONLY" = "1" ]; then
     echo "zeromount_enable=$ENABLE_ZEROMOUNT symbol=$zm_symbol"
     echo "clang_major=$clang_major probe=init/version.o result=pass"
     echo "preflight_time_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "project_fingerprint=$PROJECT_FINGERPRINT"
+    echo "effective_fingerprint=$EFFECTIVE_FINGERPRINT"
+    echo "fingerprint_overridden=$FINGERPRINT_OVERRIDDEN"
+    echo "overrides=${BUILD_OVERRIDES:-none}"
     echo "result=preflight_pass"
   } > "$DIST_PREFLIGHT_DIR/preflight-report.txt"
+  write_manifest "$DIST_PREFLIGHT_DIR/build-manifest.txt" "preflight_pass"
   cp -f "$SCRIPT_DIR/version.env" "$DIST_PREFLIGHT_DIR/version.env"
-  (cd "$DIST_PREFLIGHT_DIR" && sha256sum preflight-report.txt version.env > SHA256SUMS)
+  (cd "$DIST_PREFLIGHT_DIR" && sha256sum preflight-report.txt build-manifest.txt version.env > SHA256SUMS)
 
   log "预检通过：源码锁定提交 $KERNEL_COMMIT（$KERNEL_VERSION）、SUSFS/ZeroMount 补丁应用、selected.config 逐项校验、编译探针均已通过。"
   log "预检报告在 $DIST_PREFLIGHT_DIR（未触碰 $DIST_DIR 旧产物）；预检模式不做完整编译，未产出 Image。确认无误后以 PREFLIGHT_ONLY=0 重新运行完整编译。"
@@ -402,9 +568,14 @@ cp -f "$SCRIPT_DIR/version.env" "$DIST_DIR/version.env"
   echo "kernelsu=$KERNELSU_VERSION commit=$(git -C "$KSU_DIR" rev-parse HEAD)"
   echo "susfs=$SUSFS_VERSION branch=$SUSFS_BRANCH enable=$ENABLE_SUSFS"
   echo "zeromount_enable=$ENABLE_ZEROMOUNT symbol=$zm_symbol"
+  echo "project_fingerprint=$PROJECT_FINGERPRINT"
+  echo "effective_fingerprint=$EFFECTIVE_FINGERPRINT"
+  echo "fingerprint_overridden=$FINGERPRINT_OVERRIDDEN"
+  echo "overrides=${BUILD_OVERRIDES:-none}"
   echo "build_time_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 } > "$DIST_DIR/build-info.txt"
-(cd "$DIST_DIR" && sha256sum Image .config version.env build-info.txt > SHA256SUMS)
+write_manifest "$DIST_DIR/build-manifest.txt" "build_complete"
+(cd "$DIST_DIR" && sha256sum Image .config version.env build-info.txt build-manifest.txt > SHA256SUMS)
 
 log "编译完成，产物在 $DIST_DIR："
 ls -lh "$DIST_DIR"

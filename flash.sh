@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# pack_version=2027.01.02-3
 # 一加 16（PYB110）刷入脚本（默认只预演，不真刷）
 # 真刷条件（缺一不可）：
 #   1. FLASH_DRY_RUN=0
@@ -11,10 +12,73 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+[ -f "$SCRIPT_DIR/version.env" ] || { printf '[flash] 错误：缺失身份文件 version.env，中止。请整包覆盖上传后重试。\n' >&2; exit 1; }
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/version.env"
 DIST_DIR="${DIST_DIR:-$SCRIPT_DIR/dist}"
 BOOT_IMG="${BOOT_IMG:-$DIST_DIR/boot.img}"
+# 全文件版本握手：本脚本 pack_version 必须与 version.env 一致（大写字段+小写标记），
+# 且 dist/build-manifest.txt 的 pack_version/目标/项目指纹必须与当前包一致，
+# 否则说明是新旧混搭或旧产物，拒绝继续。
+PACK_VERSION_SELF="2027.01.02-3"
+if [ "${PACK_VERSION:-}" != "$PACK_VERSION_SELF" ]; then
+  printf '[flash] 错误：版本握手失败：本脚本 pack_version=%s，version.env PACK_VERSION=%s。仓库文件疑似混版，请整包覆盖上传后重试。\n' \
+    "$PACK_VERSION_SELF" "${PACK_VERSION:-（缺失）}" >&2
+  exit 1
+fi
+if ! grep -qxF "# pack_version=$PACK_VERSION_SELF" "$SCRIPT_DIR/version.env"; then
+  printf '[flash] 错误：version.env 缺少小写标记 # pack_version=%s，疑似混版/旧版文件，中止。请整包覆盖上传后重试。\n' "$PACK_VERSION_SELF" >&2
+  exit 1
+fi
+[ -f "$SCRIPT_DIR/selected.config" ] || { printf '[flash] 错误：缺失身份文件 selected.config，中止。请整包覆盖上传后重试。\n' >&2; exit 1; }
+SELECTED_CONFIG_SHA256="$(sha256sum "$SCRIPT_DIR/selected.config" | awk '{print $1}')"
+PROJECT_FINGERPRINT="$(printf '%s\n' \
+  "pack_version=$PACK_VERSION_SELF" \
+  "device_model=$DEVICE_MODEL" \
+  "android_version=$ANDROID_VERSION" \
+  "arch=$ARCH" \
+  "page_size=$PAGE_SIZE" \
+  "target_uname=$TARGET_UNAME" \
+  "kernel_commit=$KERNEL_COMMIT" \
+  "kernelsu_version=$KERNELSU_VERSION" \
+  "enable_susfs=1" \
+  "enable_zeromount=1" \
+  "susfs_version=$SUSFS_VERSION" \
+  "susfs_branch=$SUSFS_BRANCH" \
+  "selected_config_sha256=$SELECTED_CONFIG_SHA256" | sha256sum | cut -c1-16)"
+MANIFEST_FILE="$DIST_DIR/build-manifest.txt"
+if [ ! -f "$MANIFEST_FILE" ]; then
+  printf '[flash] 错误：缺失 %s，无法核对产物身份（旧版产物或未完整编译），中止。\n' "$MANIFEST_FILE" >&2
+  exit 1
+fi
+manifest_get() { sed -nE "s/^$1=//p" "$MANIFEST_FILE" | head -n 1; }
+MANIFEST_PACK_VERSION="$(manifest_get pack_version)"
+MANIFEST_TARGET_UNAME="$(manifest_get target_uname)"
+MANIFEST_PROJECT_FINGERPRINT="$(manifest_get project_fingerprint)"
+MANIFEST_EFFECTIVE_FINGERPRINT="$(manifest_get effective_fingerprint)"
+MANIFEST_OVERRIDDEN="$(manifest_get fingerprint_overridden)"
+if [ "$MANIFEST_PACK_VERSION" != "$PACK_VERSION_SELF" ]; then
+  printf '[flash] 错误：manifest pack_version=%s 与当前包 %s 不一致，旧产物拒绝使用，请用当前包重新编译。\n' \
+    "${MANIFEST_PACK_VERSION:-（缺失）}" "$PACK_VERSION_SELF" >&2
+  exit 1
+fi
+if [ "$MANIFEST_TARGET_UNAME" != "$TARGET_UNAME" ]; then
+  printf '[flash] 错误：manifest 目标 %s 与 version.env 目标 %s 不一致，拒绝使用不匹配产物。\n' \
+    "${MANIFEST_TARGET_UNAME:-（缺失）}" "$TARGET_UNAME" >&2
+  exit 1
+fi
+if [ "$MANIFEST_PROJECT_FINGERPRINT" != "$PROJECT_FINGERPRINT" ]; then
+  printf '[flash] 错误：manifest 项目指纹 %s 与当前包指纹 %s 不一致，产物不属于当前项目配置，拒绝使用。\n' \
+    "${MANIFEST_PROJECT_FINGERPRINT:-（缺失）}" "$PROJECT_FINGERPRINT" >&2
+  exit 1
+fi
+[ -n "$MANIFEST_EFFECTIVE_FINGERPRINT" ] || { printf '[flash] 错误：manifest 缺少有效构建指纹，中止。\n' >&2; exit 1; }
+if [ "$MANIFEST_OVERRIDDEN" = "1" ]; then
+  printf '[flash] 警告：该产物为覆盖构建（有效指纹 %s != 项目指纹 %s，覆盖项：%s），确认这是你想要的配置再继续。\n' \
+    "$MANIFEST_EFFECTIVE_FINGERPRINT" "$PROJECT_FINGERPRINT" "$(manifest_get overrides)"
+fi
+printf '[flash] 版本握手与 manifest 核对通过：pack_version=%s 指纹=%s 目标=%s\n' \
+  "$PACK_VERSION_SELF" "$MANIFEST_EFFECTIVE_FINGERPRINT" "$TARGET_UNAME"
 FLASH_DRY_RUN="${FLASH_DRY_RUN:-1}"
 FLASH_CONFIRM="${FLASH_CONFIRM:-}"
 
